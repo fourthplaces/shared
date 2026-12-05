@@ -1,0 +1,27 @@
+{
+  "name": "@fourthplaces/machine",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Generic deterministic unidirectional state machine (stamp -> reduce -> engines -> listeners) with React bindings and test helpers.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./react": "./src/react.tsx",
+    "./testing": "./src/testing.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "immer": "^10.1.1"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  }
+}

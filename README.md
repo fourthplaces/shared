@@ -11,6 +11,7 @@ Shared, domain-free libraries used across Fourth Places repositories (`rootsigna
   - `rust/trace-export` — OTLP tracing export layer
 - `ts/` — npm workspace (`package.json` at repo root)
   - `ts/live-view` (`@fourthplaces/live-view`) — live snapshot + patch stream client & codecs paired with `rust/live-view`
+  - `ts/machine` (`@fourthplaces/machine`) — deterministic unidirectional state machine (`createMachine`, `reducers`, React bindings, and test helpers) shared across Unplug, Omono, and Dotwork
 
 ## Admission rules
 
