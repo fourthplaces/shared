@@ -112,6 +112,7 @@ export function createMachine<S, E extends BaseEvent, D extends object = object>
       };
     },
     dispose: () => {
+      if (disposed) return;
       disposed = true;
       waiting.length = 0;
       for (const engine of engines) engine.dispose?.();

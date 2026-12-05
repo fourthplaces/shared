@@ -1,4 +1,6 @@
 /target
 node_modules/
+dist/
+*.tgz
 .DS_Store
 *.swp

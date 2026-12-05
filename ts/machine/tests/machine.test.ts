@@ -131,6 +131,7 @@ describe('@fourthplaces/machine', () => {
     assert.equal(machine.getState().count, 4);
 
     machine.dispose();
+    machine.dispose();
     assert.equal(disposedCount, 2);
     machine.dispatch({ type: 'ui/incremented', by: 10 });
     assert.equal(machine.getState().count, 4);
