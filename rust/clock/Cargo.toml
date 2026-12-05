@@ -1,0 +1,27 @@
+# clock: one source of time (docs/plans/v2/design/2026-10-06-clock.md, FROZEN rev 7).
+[package]
+name = "clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+
+[lib]
+name = "clock"
+path = "src/lib.rs"
+
+[features]
+# The pretend kinds (`manual`, `flowing`, `tokio_paused`) and `ClockControl`. A production binary does not turn
+# this on, so it cannot name a clock that stamps rows with made-up time (design S12). The reach markers join
+# when the `marks` crate exists.
+testkit = []
+
+[dependencies]
+chrono.workspace = true
+# rt: `Handle`, so `tokio_paused` reads the clock of the runtime it was born in. time: tokio's `Instant`.
+# Pausing time (`test-util`) is the test crate's own choice, as in archive's `fakes` feature.
+tokio = { version = "1", features = ["rt", "time"] }
+
+[lints]
+workspace = true

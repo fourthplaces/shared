@@ -1,0 +1,11 @@
+{
+  "name": "@fourthplaces/live-view",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
+  }
+}

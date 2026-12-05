@@ -1,0 +1,12 @@
+{
+  "name": "@fourthplaces/shared",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "ts/*"
+  ],
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "check": "npm run check --workspaces --if-present"
+  }
+}
