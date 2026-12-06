@@ -16,7 +16,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --lib --tests
+      - run: cargo test -p live-view --features axum --lib --tests
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p live-view --all-targets --features axum -- -D warnings
 
   ts:
     runs-on: ubuntu-latest
