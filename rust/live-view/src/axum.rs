@@ -19,18 +19,31 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use std::convert::Infallible;
 
-/// Returns `true` when `Accept` explicitly includes `text/event-stream`.
+/// Returns `true` when `Accept` explicitly includes `text/event-stream` with a non-zero quality
+/// weight (RFC 9110: `q=0` explicitly excludes a media type).
 pub fn wants_stream(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
             v.split(',').any(|part| {
-                part.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("text/event-stream")
+                let mut segments = part.split(';');
+                let media = segments.next().unwrap_or("").trim();
+                if !media.eq_ignore_ascii_case("text/event-stream") {
+                    return false;
+                }
+                for param in segments {
+                    if let Some((k, val)) = param.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("q") {
+                            if let Ok(q) = val.trim().parse::<f32>() {
+                                if q <= 0.0 {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
             })
         })
 }
@@ -46,13 +59,37 @@ pub fn error_status(err: LiveViewError) -> StatusCode {
 }
 
 /// Convert a [`LiveView`] frame stream into an SSE [`Response`] with `Cache-Control: no-store`.
-/// Terminates cleanly after emitting [`Frame::Revoke`].
-pub fn sse_response<S, P>(frames: Frames<S, P>) -> Response
+///
+/// Awaits the first frame before sending `200 OK text/event-stream` so immediate auth, refusal,
+/// or not-found errors return their real HTTP status (`401`/`403`/`404`) instead of a silent empty
+/// `200 OK` stream. Terminates cleanly after emitting [`Frame::Revoke`].
+pub async fn sse_response<S, P>(mut frames: Frames<S, P>) -> Response
 where
     S: Serialize + Send + 'static,
     P: Serialize + Send + 'static,
 {
-    let stream = futures_util::stream::unfold(Some(frames), |state| async move {
+    let first = match frames.next().await {
+        Some(Ok(first)) => first,
+        Some(Err(err)) => {
+            let mut response = error_status(err).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return response;
+        }
+        None => {
+            let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return response;
+        }
+    };
+
+    let combined: Frames<S, P> =
+        Box::pin(futures_util::stream::once(std::future::ready(Ok(first))).chain(frames));
+
+    let stream = futures_util::stream::unfold(Some(combined), |state| async move {
         let mut frames = state?;
         match frames.next().await? {
             Ok(frame) => {
@@ -75,10 +112,6 @@ where
 
 /// Deliver a [`LiveView`] as either a JSON [`crate::Snapshot`] or an SSE [`Frame`] stream
 /// based on the request's `Accept` header.
-///
-/// For SSE streams, awaits the first frame before sending `200 OK text/event-stream` so
-/// immediate auth, refusal, or not-found errors return their real HTTP status (`401`/`403`/`404`)
-/// instead of a silent empty `200 OK` stream that triggers client retry loops.
 pub async fn deliver<Q, S, P>(
     view: impl LiveView<Q, S, P> + 'static,
     query: Q,
@@ -91,29 +124,7 @@ where
     P: Serialize + Send + 'static,
 {
     if wants_stream(headers) {
-        let mut frames = view.watch(query, since);
-        return match frames.next().await {
-            Some(Ok(first)) => {
-                let combined: Frames<S, P> = Box::pin(
-                    futures_util::stream::once(std::future::ready(Ok(first))).chain(frames),
-                );
-                sse_response(combined)
-            }
-            Some(Err(err)) => {
-                let mut response = error_status(err).into_response();
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }
-            None => {
-                let mut response = StatusCode::NO_CONTENT.into_response();
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }
-        };
+        return sse_response(view.watch(query, since)).await;
     }
 
     let mut response = match view.read(query).await {

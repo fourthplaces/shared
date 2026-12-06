@@ -318,7 +318,17 @@ where
             let mut downstream = None;
             let mut resumed_unchanged = false;
             loop {
-                let frame = stream.next().await.ok_or(LiveViewError::Transport)??;
+                let frame = match stream.next().await {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(LiveViewError::NotFound))
+                        if previous.is_none() && since.is_some() =>
+                    {
+                        yield Frame::Revoke;
+                        break;
+                    }
+                    Some(Err(err)) => Err(err)?,
+                    None => Err(LiveViewError::Transport)?,
+                };
                 if previous.is_none() {
                     if let Frame::Unchanged { cursor: ref up_cursor } = frame {
                         if let (Some(down_cursor), Some(expected_up)) = (&since, &paired_up) {
@@ -441,5 +451,46 @@ mod tests {
             }
             other => panic!("expected replace, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn projected_watch_emits_revoke_when_resuming_after_cursor_pair_eviction() {
+        struct RevokedUpstream;
+        impl LiveView<(), u32, Never> for RevokedUpstream {
+            fn read(&self, _: ()) -> BoxFuture<'_, Result<Snapshot<u32>, LiveViewError>> {
+                Box::pin(async { Err(LiveViewError::NotFound) })
+            }
+            fn watch(&self, _: (), _since: Option<Cursor>) -> Frames<u32, Never> {
+                Box::pin(futures_util::stream::once(std::future::ready(Err(
+                    LiveViewError::NotFound,
+                ))))
+            }
+        }
+
+        // Fresh host simulates restart / cursor-pair eviction (`paired_up == None`).
+        let host = Host::new(HmacSigner::new(&[9u8; 32]));
+        let binding = Binding {
+            reader: "r1".into(),
+            authority_scope: "s1".into(),
+            representation: "front/v2".into(),
+        };
+        let proj = project::<_, _, _, _, Never>(
+            host,
+            binding,
+            Arc::new(RevokedUpstream),
+            |v: &u32| *v,
+            None,
+        );
+
+        // Fresh watch (no `since`) still returns NotFound.
+        assert_eq!(
+            proj.watch((), None).next().await,
+            Some(Err(LiveViewError::NotFound))
+        );
+
+        // Reconnect carrying a stale downstream `since` cursor emits `Frame::Revoke` and terminates!
+        let mut resumed = proj.watch((), Some(Cursor("stale-down-cursor".into())));
+        assert_eq!(resumed.next().await, Some(Ok(Frame::Revoke)));
+        assert!(resumed.next().await.is_none());
     }
 }

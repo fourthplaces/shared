@@ -91,6 +91,11 @@ fn header_negotiation_and_error_status_mapping() {
             .unwrap(),
     );
     assert!(wants_stream(&h));
+    h.insert(
+        header::ACCEPT,
+        "application/json, text/event-stream;q=0".parse().unwrap(),
+    );
+    assert!(!wants_stream(&h));
 
     assert_eq!(error_status(LiveViewError::NotFound), StatusCode::NOT_FOUND);
     assert_eq!(
