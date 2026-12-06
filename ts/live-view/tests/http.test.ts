@@ -218,3 +218,79 @@ test("watchLiveView stops immediately on non-retryable 404/401 SSE errors withou
   assert.equal(seenErrors.length, 1)
   assert.ok(seenErrors[0] instanceof LiveViewError && seenErrors[0].code === "not_found")
 })
+
+test("httpLiveView preserves URL fragments, handles bare SSE event reset, captive-portal 200 HTML as transport, bound class apply, and 401 revoke", async () => {
+  // 1. Bare `event` resets event name back to "message" per WHATWG SSE spec.
+  const events: Array<{ name: string; data: string }> = []
+  await assert.rejects(
+    async () => {
+      for await (const ev of serverEvents("http://local/ev", {
+        fetch: async () => sseStream(["event: notice\nevent\ndata: OK\n\n"]),
+      })) {
+        events.push(ev)
+      }
+    },
+    (err: unknown) => err instanceof LiveViewError && err.code === "transport",
+  )
+  assert.deepEqual(events, [{ name: "message", data: "OK" }])
+
+  // 2. Fragment preserved + 200 text/html captive portal maps to retryable transport, not refused.
+  const seenUrls: string[] = []
+  const fragView = httpLiveView<{ room: string }, number>("http://local/live#details", {
+    fetch: async (input) => {
+      seenUrls.push(String(input))
+      return new Response("<html>login</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      })
+    },
+  })
+  await assert.rejects(
+    () => fragView.read({ room: "alpha" }),
+    (err: unknown) => err instanceof LiveViewError && err.code === "transport" && err.retryable,
+  )
+  assert.equal(seenUrls[0], "http://local/live?room=alpha#details")
+
+  // 3. Class-based LiveView with `this` in apply + 401 after delivery triggers onRevoked (and catches throwing onRevoked).
+  class StatefulView {
+    private delta = 10
+    async read(): Promise<Snapshot<number>> {
+      return { cursor: "c1", value: 1 }
+    }
+    apply(state: number, patch: number): number {
+      return state + patch + this.delta
+    }
+    private attempt = 0
+    async *watch(_q: Record<string, never>, opts?: { since?: string }): AsyncIterable<Frame<number, number>> {
+      this.attempt += 1
+      if (this.attempt === 1) {
+        yield { type: "replace", cursor: "c1", value: 1 }
+        yield { type: "patch", base: "c1", cursor: "c2", patch: 5 }
+        throw new LiveViewError("transport")
+      }
+      assert.equal(opts?.since, "c2")
+      throw new LiveViewError("unauthenticated")
+    }
+  }
+
+  const values: number[] = []
+  let revokedCalls = 0
+  const errors: unknown[] = []
+  await new Promise<void>((resolve) => {
+    watchLiveView(new StatefulView(), {}, {
+      retryDelayMs: 5,
+      onSnapshot: (s) => values.push(s.value),
+      onRevoked: () => {
+        revokedCalls += 1
+        throw new Error("callback boom")
+      },
+      onError: (err) => {
+        errors.push(err)
+        if (err instanceof LiveViewError && err.code === "unauthenticated") resolve()
+      },
+    })
+  })
+  assert.deepEqual(values, [1, 16])
+  assert.equal(revokedCalls, 1)
+  assert.ok(errors.some((e) => e instanceof Error && e.message === "callback boom"))
+})

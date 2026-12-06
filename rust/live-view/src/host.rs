@@ -232,7 +232,7 @@ where
                 // One candidate occupies this pull-driven stream. A wake during its
                 // authorization/read fences it before the consumer can take its bytes.
                 match result{
-                    Err(ReadError::Revoked) if baseline.is_some() || since.is_some()=>{yield Frame::Revoke;break}
+                    Err(ReadError::Revoked | ReadError::Failed(LiveViewError::NotFound)) if baseline.is_some() || since.is_some()=>{yield Frame::Revoke;break}
                     Err(e)=>Err(LiveViewError::from(e))?,
                     Ok(_) if dirty=>{needs_read=true;continue}
                     Ok(value)=>{

@@ -292,3 +292,57 @@ async fn delivers_json_snapshot_sse_patches_unchanged_resume_and_revoke() {
     assert_eq!(resume_frame, Frame::Revoke);
     assert!(resume_body.next().await.is_none());
 }
+
+#[tokio::test]
+async fn sse_handles_multiple_accept_headers_midstream_refusal_and_first_frame_serialization_error() {
+    use live_view::axum::{sse_response, wants_stream};
+
+    // Multiple Accept header lines (RFC 9110 §5.2): second line requests SSE.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.append(header::ACCEPT, "application/json;q=0".parse().unwrap());
+    headers.append(header::ACCEPT, "text/event-stream".parse().unwrap());
+    assert!(wants_stream(&headers));
+
+    // Mid-stream Refused error after Replace emits Frame::Revoke and closes cleanly.
+    let frames: live_view::Frames<u32, live_view::Never> = Box::pin(futures_util::stream::iter([
+        Ok(Frame::Replace {
+            cursor: Cursor("c1".into()),
+            value: 1,
+        }),
+        Err(LiveViewError::Refused),
+    ]));
+    let resp = sse_response(frames).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body().into_data_stream();
+    let mut received: Vec<Frame<u32, live_view::Never>> = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let bytes = chunk.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for line in text.lines() {
+            if let Some(json) = line.strip_prefix("data:") {
+                received.push(serde_json::from_str(json.trim()).unwrap());
+            }
+        }
+    }
+    assert_eq!(
+        received,
+        vec![
+            Frame::Replace {
+                cursor: Cursor("c1".into()),
+                value: 1,
+            },
+            Frame::Revoke,
+        ]
+    );
+
+    // Unserializable first frame returns 500 instead of committing an empty 200 OK stream.
+    let mut bad_map = std::collections::BTreeMap::new();
+    bad_map.insert((1u8, 2u8), "x");
+    let bad_frames: live_view::Frames<std::collections::BTreeMap<(u8, u8), &'static str>, live_view::Never> =
+        Box::pin(futures_util::stream::iter([Ok(Frame::Replace {
+            cursor: Cursor("c1".into()),
+            value: bad_map,
+        })]));
+    let bad_resp = sse_response(bad_frames).await;
+    assert_eq!(bad_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
