@@ -72,6 +72,9 @@ async function get(
   const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase()
   if (response.ok && contentType === accept) return response
   await response.body?.cancel()
+  // A 2xx response with an unexpected content-type (e.g. a captive portal or proxy HTML page)
+  // is a transient transport failure, not a terminal access refusal.
+  if (response.ok) throw new LiveViewError("transport")
   const status = response.status
   if (status === 401) throw new LiveViewError("unauthenticated")
   if (status === 404) throw new LiveViewError("not_found")
@@ -158,6 +161,8 @@ export async function* serverEvents(
       data = []
     } else if (line === "data" || line.startsWith("data:")) {
       data.push(line.slice(5).replace(/^ /, ""))
+    } else if (line === "event") {
+      name = "message"
     } else if (line.startsWith("event:")) {
       name = line.slice(6).replace(/^ /, "") || "message"
     }
@@ -189,7 +194,10 @@ export function httpLiveView<Q extends { [K in keyof Q]: QueryParam }, S, P = ne
     }
     if (since !== undefined) params.set("since", since)
     if (!params.size) return url
-    return url + (url.includes("?") ? "&" : "?") + params.toString()
+    const hashIdx = url.indexOf("#")
+    const base = hashIdx === -1 ? url : url.slice(0, hashIdx)
+    const fragment = hashIdx === -1 ? "" : url.slice(hashIdx)
+    return base + (base.includes("?") ? "&" : "?") + params.toString() + fragment
   }
 
   return {
@@ -247,21 +255,23 @@ export function watchLiveView<Q, S, P = never>(
   const baseRetryDelayMs = Math.max(1, options.retryDelayMs ?? 1500)
   const maxRetryDelayMs = Math.max(baseRetryDelayMs, options.maxRetryDelayMs ?? 30_000)
 
+  const apply = view.apply ? (state: S, patch: P) => view.apply!(state, patch) : undefined
+
   void (async () => {
     let current: Snapshot<S> | undefined
     let hadDeliveredSnapshot = false
     let consecutiveFailures = 0
     while (!controller.signal.aborted) {
-      let resetRequested = false
+      let immediateRecovery = false
       try {
         for await (const frame of view.watch(query, {
           since: current?.cursor,
           signal: controller.signal,
         })) {
           if (controller.signal.aborted) return
-          consecutiveFailures = 0
-          const applied = reduceFrame(current, frame, view.apply)
+          const applied = reduceFrame(current, frame, apply)
           if (applied.kind === "ready") {
+            consecutiveFailures = 0
             current = applied.snapshot
             hadDeliveredSnapshot = true
             try {
@@ -278,8 +288,10 @@ export function watchLiveView<Q, S, P = never>(
             }
             return
           } else {
+            // Only skip retry backoff when recovering from an active cursor baseline;
+            // repeated resets with no baseline must back off to avoid a tight spin.
+            immediateRecovery = current !== undefined
             current = undefined
-            resetRequested = true
             break
           }
         }
@@ -287,10 +299,14 @@ export function watchLiveView<Q, S, P = never>(
         if (controller.signal.aborted) return
         if (err instanceof LiveViewError && !err.retryable) {
           if (
-            (err.code === "not_found" || err.code === "refused") &&
+            (err.code === "not_found" || err.code === "refused" || err.code === "unauthenticated") &&
             (current !== undefined || hadDeliveredSnapshot)
           ) {
-            options.onRevoked?.()
+            try {
+              options.onRevoked?.()
+            } catch (cbErr) {
+              options.onError?.(cbErr)
+            }
           }
           options.onError?.(err)
           return
@@ -298,7 +314,7 @@ export function watchLiveView<Q, S, P = never>(
         options.onError?.(err)
       }
       if (controller.signal.aborted) return
-      if (!resetRequested) {
+      if (!immediateRecovery) {
         const expDelay = Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** Math.min(consecutiveFailures, 10))
         consecutiveFailures += 1
         // Full-range jitter in [0.5x, 1.0x] prevents synchronized reconnect thundering herds.
