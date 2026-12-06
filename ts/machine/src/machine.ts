@@ -55,7 +55,22 @@ export function createMachine<S, E extends BaseEvent, D extends object = object>
   deps?: D & Partial<MachineDeps>;
   listener?: (state: S, event: Stamped<E>) => void;
 }): Machine<S, E> {
-  const deps = { ...defaultDeps(), ...options.deps } as D & MachineDeps;
+  const rawDeps = options.deps;
+  const hasIds = typeof rawDeps?.ids === 'function';
+  const hasClock = typeof rawDeps?.clock === 'function';
+  const fallback = hasIds && hasClock ? null : defaultDeps();
+  const deps = (
+    rawDeps && hasIds && hasClock
+      ? rawDeps
+      : Object.assign(
+          Object.create(rawDeps ? Object.getPrototypeOf(rawDeps) : Object.prototype),
+          rawDeps,
+          {
+            ids: hasIds ? () => rawDeps!.ids!() : fallback!.ids,
+            clock: hasClock ? () => rawDeps!.clock!() : fallback!.clock,
+          },
+        )
+  ) as D & MachineDeps;
   let state = freeze(options.initialState, true);
   let handling = false;
   let disposed = false;

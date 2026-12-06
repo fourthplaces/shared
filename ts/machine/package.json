@@ -1,6 +1,6 @@
 {
   "name": "@fourthplaces/machine",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "description": "Generic deterministic unidirectional state machine (stamp -> reduce -> engines -> listeners) with React bindings and test helpers.",
   "type": "module",

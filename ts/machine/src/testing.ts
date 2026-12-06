@@ -29,9 +29,25 @@ export function runMachine<S, E extends BaseEvent, D extends object = object>(op
 }) {
   const log: Stamped<E>[] = [];
   const waiters: { test: (e: Stamped<E>) => boolean; done: (e: Stamped<E>) => void }[] = [];
+  const rawDeps = options.deps;
+  const hasIds = typeof rawDeps?.ids === 'function';
+  const hasClock = typeof rawDeps?.clock === 'function';
+  const fallback = hasIds && hasClock ? null : fakeDeps();
+  const deps = (
+    rawDeps && hasIds && hasClock
+      ? rawDeps
+      : Object.assign(
+          Object.create(rawDeps ? Object.getPrototypeOf(rawDeps) : Object.prototype),
+          rawDeps,
+          {
+            ids: hasIds ? () => rawDeps!.ids!() : fallback!.ids,
+            clock: hasClock ? () => rawDeps!.clock!() : fallback!.clock,
+          },
+        )
+  ) as D & MachineDeps;
   const machine = createMachine({
     ...options,
-    deps: { ...fakeDeps(), ...options.deps } as D & MachineDeps,
+    deps,
     listener: (_, event) => {
       log.push(event);
       for (const w of waiters.filter((w) => w.test(event))) {
@@ -44,12 +60,22 @@ export function runMachine<S, E extends BaseEvent, D extends object = object>(op
   const waitForEvent = <T extends E['type']>(
     type: T,
     test: (e: Stamped<Extract<E, { type: T }>>) => boolean = () => true,
+    ms = 2000,
   ) =>
-    new Promise<Stamped<Extract<E, { type: T }>>>((resolve) => {
-      waiters.push({
-        test: (e) => e.type === type && test(e as never),
-        done: (e) => resolve(e as never),
-      });
+    new Promise<Stamped<Extract<E, { type: T }>>>((resolve, reject) => {
+      const entry = {
+        test: (e: Stamped<E>) => e.type === type && test(e as never),
+        done: (e: Stamped<E>) => {
+          clearTimeout(timer);
+          resolve(e as never);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error(`waited ${ms} ms for "${type}" and it did not come. Seen: ${log.map((e) => e.type).join(', ')}`));
+      }, ms);
+      waiters.push(entry);
     });
 
   return { ...machine, log, waitForEvent, types: () => log.map((e) => e.type) };

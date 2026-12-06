@@ -149,4 +149,37 @@ describe('@fourthplaces/machine', () => {
     assert.equal(result.count, 7);
     assert.equal(result.lastId, 'e2');
   });
+
+  it('preserves prototype ids/clock methods on injected class deps', () => {
+    class CustomDeps {
+      private seq = 0;
+      ids() {
+        return `proto-${++this.seq}`;
+      }
+      clock() {
+        return `2026-12-05T00:00:0${this.seq}.000Z`;
+      }
+    }
+    const machine = createMachine({
+      reducer: rootReducer,
+      initialState: initial,
+      deps: new CustomDeps(),
+    });
+    machine.dispatch({ type: 'ui/incremented', by: 1 });
+    assert.equal(machine.getState().lastId, 'proto-1');
+    assert.equal(machine.getState().lastAt, '2026-12-05T00:00:01.000Z');
+    machine.dispose();
+  });
+
+  it('waitForEvent rejects when the expected event does not arrive within ms', async () => {
+    const machine = runMachine({
+      reducer: rootReducer,
+      initialState: initial,
+    });
+    await assert.rejects(
+      () => machine.waitForEvent('engine/started', () => true, 20),
+      /waited 20 ms for "engine\/started"/,
+    );
+    machine.dispose();
+  });
 });
