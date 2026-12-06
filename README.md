@@ -7,10 +7,10 @@ Shared, domain-free libraries used across Fourth Places repositories (`rootsigna
 - `rust/` — Rust workspace (`Cargo.toml` at repo root)
   - `rust/clock` — one source of time (`Clock`, `Time`, testkit clocks)
   - `rust/durable` (+ `rust/durable/derive`) — generic Postgres durable job execution, chaining, and replay
-  - `rust/live-view` — live snapshot + patch stream protocol (Rust host & codecs)
+  - `rust/live-view` — live snapshot + patch stream protocol (Rust host, codecs, and optional `axum` HTTP/SSE delivery adapter)
   - `rust/trace-export` — OTLP tracing export layer
 - `ts/` — npm workspace (`package.json` at repo root)
-  - `ts/live-view` (`@fourthplaces/live-view`) — live snapshot + patch stream client & codecs paired with `rust/live-view`
+  - `ts/live-view` (`@fourthplaces/live-view`) — live snapshot + patch stream client, codecs, and `@fourthplaces/live-view/http` HTTP/SSE adapter paired with `rust/live-view`
   - `ts/machine` (`@fourthplaces/machine`) — deterministic unidirectional state machine (`createMachine`, `reducers`, React bindings, and test helpers) shared across Unplug, Omono, and Dotwork
 
 ## Admission rules

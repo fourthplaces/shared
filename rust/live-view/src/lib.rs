@@ -1,3 +1,5 @@
+#[cfg(feature = "axum")]
+pub mod axum;
 mod codecs;
 mod host;
 pub use codecs::*;

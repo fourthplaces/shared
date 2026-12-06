@@ -1,0 +1,207 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { LiveViewError, orderedList, type Frame, type Snapshot, type Splice } from "../src/index.ts"
+import { decodeFrame, httpLiveView, serverEvents, watchLiveView } from "../src/http.ts"
+
+function sseStream(chunks: string[]): Response {
+  const encoder = new TextEncoder()
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+      controller.close()
+    },
+  })
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  })
+}
+
+test("decodeFrame validates all four wire frame variants and rejects malformed frames", () => {
+  assert.deepEqual(decodeFrame('{"type":"replace","cursor":"c1","value":[1]}'), {
+    type: "replace",
+    cursor: "c1",
+    value: [1],
+  })
+  assert.deepEqual(decodeFrame('{"type":"patch","base":"c1","cursor":"c2","patch":[]}'), {
+    type: "patch",
+    base: "c1",
+    cursor: "c2",
+    patch: [],
+  })
+  assert.deepEqual(decodeFrame('{"type":"unchanged","cursor":"c2"}'), {
+    type: "unchanged",
+    cursor: "c2",
+  })
+  assert.deepEqual(decodeFrame('{"type":"revoke"}'), { type: "revoke" })
+
+  for (const bad of ["not-json", "{}", '{"type":"replace","cursor":"c1"}', '{"type":"patch","cursor":"c2","patch":[]}']) {
+    assert.throws(() => decodeFrame(bad), (err: unknown) => err instanceof LiveViewError && err.code === "refused")
+  }
+})
+
+test("serverEvents parses chunked CRLF and multi-line data events and discards trailing incomplete records", async () => {
+  const fetchFn: typeof globalThis.fetch = async () =>
+    sseStream([
+      "event: update\r\ndata: line-1\r",
+      "\ndata: line-2\r\n\r\n",
+      "data: incomplete-without-blank-line",
+    ])
+
+  const events: Array<{ name: string; data: string }> = []
+  await assert.rejects(
+    async () => {
+      for await (const ev of serverEvents("http://local/events", { fetch: fetchFn })) {
+        events.push(ev)
+      }
+    },
+    (err: unknown) => err instanceof LiveViewError && err.code === "transport",
+  )
+  assert.deepEqual(events, [{ name: "update", data: "line-1\nline-2" }])
+})
+
+test("httpLiveView negotiates Accept headers, maps HTTP errors, and watchLiveView folds orderedList patches with cursor reset", async () => {
+  type Item = { id: string; text: string }
+  const seenUrls: string[] = []
+  const seenAccepts: string[] = []
+  let streamAttempt = 0
+
+  const fakeFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    const accept = new Headers(init?.headers).get("accept") ?? ""
+    seenUrls.push(url)
+    seenAccepts.push(accept)
+
+    if (url.includes("missing=1")) {
+      return new Response("not found", { status: 404, headers: { "content-type": "application/json" } })
+    }
+    if (accept === "application/json") {
+      const snap: Snapshot<Item[]> = { cursor: "c1", value: [{ id: "a", text: "one" }] }
+      return new Response(JSON.stringify(snap), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    streamAttempt += 1
+    if (streamAttempt === 1) {
+      // Emit Replace -> orderedList Patch -> mismatched Patch (triggers cursor reset + immediate re-watch!)
+      const frames: Frame<Item[], Splice<Item>[]>[] = [
+        { type: "replace", cursor: "c1", value: [{ id: "a", text: "one" }] },
+        {
+          type: "patch",
+          base: "c1",
+          cursor: "c2",
+          patch: [{ index: 1, deleteCount: 0, insert: [{ id: "b", text: "two" }] }],
+        },
+        {
+          type: "patch",
+          base: "stale-cursor",
+          cursor: "c3",
+          patch: [],
+        },
+      ]
+      return sseStream(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`))
+    }
+
+    // Second attempt after reset arrives with no `since` and delivers fresh Replace -> Unchanged -> Revoke
+    const frames: Frame<Item[], Splice<Item>[]>[] = [
+      {
+        type: "replace",
+        cursor: "c3",
+        value: [
+          { id: "a", text: "one" },
+          { id: "b", text: "two" },
+          { id: "c", text: "three" },
+        ],
+      },
+      { type: "unchanged", cursor: "c3" },
+      { type: "revoke" },
+    ]
+    return sseStream(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`))
+  }
+
+  const view = httpLiveView<{ room: string; missing?: number }, Item[], Splice<Item>[]>(
+    "http://127.0.0.1:41234/live/items",
+    {
+      codec: orderedList((item) => item.id),
+      fetch: fakeFetch,
+      headers: { "X-Client": "shared-test" },
+    },
+  )
+
+  const snap = await view.read({ room: "alpha" })
+  assert.equal(snap.cursor, "c1")
+  assert.equal(snap.value.length, 1)
+  assert.equal(seenAccepts[0], "application/json")
+  assert.equal(seenUrls[0], "http://127.0.0.1:41234/live/items?room=alpha")
+
+  await assert.rejects(
+    () => view.read({ room: "alpha", missing: 1 }),
+    (err: unknown) => err instanceof LiveViewError && err.code === "not_found" && !err.retryable,
+  )
+
+  const snapshots: Snapshot<Item[]>[] = []
+  let revoked = false
+  await new Promise<void>((resolve) => {
+    watchLiveView(view, { room: "alpha" }, {
+      retryDelayMs: 5,
+      onSnapshot: (s) => snapshots.push(s),
+      onRevoked: () => {
+        revoked = true
+        resolve()
+      },
+    })
+  })
+
+  assert.equal(revoked, true)
+  assert.equal(streamAttempt, 2)
+  assert.deepEqual(
+    snapshots.map((s) => [s.cursor, s.value.map((x) => x.id)]),
+    [
+      ["c1", ["a"]],
+      ["c2", ["a", "b"]],
+      ["c3", ["a", "b", "c"]],
+      ["c3", ["a", "b", "c"]],
+    ],
+  )
+  // After cursor mismatch reset, the reconnect URL must not carry the stale `since` cursor
+  assert.equal(seenUrls[seenUrls.length - 1], "http://127.0.0.1:41234/live/items?room=alpha")
+})
+
+test("watchLiveView stops immediately on non-retryable 404/401 SSE errors without looping", async () => {
+  let calls = 0
+  const fakeFetch: typeof fetch = async () => {
+    calls += 1
+    return new Response("not found", { status: 404 })
+  }
+
+  const view = httpLiveView<{ id: string }, { ok: boolean }>(
+    "http://127.0.0.1:41234/live/revoked",
+    { fetch: fakeFetch },
+  )
+
+  const seenErrors: unknown[] = []
+  await new Promise<void>((resolve) => {
+    watchLiveView(
+      view,
+      { id: "gone" },
+      {
+        retryDelayMs: 5,
+        onSnapshot: () => {
+          throw new Error("should not deliver snapshot on 404")
+        },
+        onError: (err) => {
+          seenErrors.push(err)
+          resolve()
+        },
+      },
+    )
+  })
+
+  // Wait briefly to prove no second retry fires
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(calls, 1)
+  assert.equal(seenErrors.length, 1)
+  assert.ok(seenErrors[0] instanceof LiveViewError && seenErrors[0].code === "not_found")
+})
