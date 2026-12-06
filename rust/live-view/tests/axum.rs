@@ -228,7 +228,7 @@ async fn delivers_json_snapshot_sse_patches_unchanged_resume_and_revoke() {
     assert!(body.next().await.is_none());
 
     // 3. Subsequent JSON read after revoke returns 404 NotFound
-    let revoked_resp = app(state)
+    let revoked_resp = app(state.clone())
         .oneshot(
             Request::builder()
                 .uri("/live/rows")
@@ -239,4 +239,51 @@ async fn delivers_json_snapshot_sse_patches_unchanged_resume_and_revoke() {
         .await
         .unwrap();
     assert_eq!(revoked_resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. Fresh SSE connect (no `since`) after revoke returns 404 NotFound BEFORE opening SSE
+    //    (prevents 200 OK empty stream -> infinite client retry loop!).
+    let revoked_sse_fresh = app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/live/rows")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_sse_fresh.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        revoked_sse_fresh
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 5. Reconnecting SSE client carrying `?since=<old_cursor>` after revoke receives `Frame::Revoke`
+    //    so it immediately clears stale revoked bytes from memory!
+    let revoked_sse_resume = app(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/live/rows?since={}", snap.cursor.0))
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_sse_resume.status(), StatusCode::OK);
+    let mut resume_body = revoked_sse_resume.into_body().into_data_stream();
+    let resume_chunk = resume_body.next().await.unwrap().unwrap();
+    let resume_text = std::str::from_utf8(&resume_chunk).unwrap();
+    let resume_json = resume_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .unwrap()
+        .trim();
+    let resume_frame: Frame<Vec<Row>, Vec<Splice<Row>>> =
+        serde_json::from_str(resume_json).unwrap();
+    assert_eq!(resume_frame, Frame::Revoke);
+    assert!(resume_body.next().await.is_none());
 }

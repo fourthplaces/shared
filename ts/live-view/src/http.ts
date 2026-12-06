@@ -34,6 +34,7 @@ export interface WatchLiveViewOptions<S> {
   onRevoked?: () => void
   onError?: (error: unknown) => void
   retryDelayMs?: number
+  maxRetryDelayMs?: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -243,10 +244,12 @@ export function watchLiveView<Q, S, P = never>(
   options: WatchLiveViewOptions<S>,
 ): () => void {
   const controller = new AbortController()
-  const retryDelayMs = options.retryDelayMs ?? 1500
+  const baseRetryDelayMs = Math.max(1, options.retryDelayMs ?? 1500)
+  const maxRetryDelayMs = Math.max(baseRetryDelayMs, options.maxRetryDelayMs ?? 30_000)
 
   void (async () => {
     let current: Snapshot<S> | undefined
+    let consecutiveFailures = 0
     while (!controller.signal.aborted) {
       let resetRequested = false
       try {
@@ -255,6 +258,7 @@ export function watchLiveView<Q, S, P = never>(
           signal: controller.signal,
         })) {
           if (controller.signal.aborted) return
+          consecutiveFailures = 0
           const applied = reduceFrame(current, frame, view.apply)
           if (applied.kind === "ready") {
             current = applied.snapshot
@@ -278,8 +282,12 @@ export function watchLiveView<Q, S, P = never>(
       }
       if (controller.signal.aborted) return
       if (!resetRequested) {
+        const expDelay = Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** Math.min(consecutiveFailures, 10))
+        consecutiveFailures += 1
+        // Full-range jitter in [0.5x, 1.0x] prevents synchronized reconnect thundering herds.
+        const jitteredDelay = Math.max(1, Math.round(expDelay * (0.5 + Math.random() * 0.5)))
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, retryDelayMs)
+          const timer = setTimeout(resolve, jitteredDelay)
           controller.signal.addEventListener(
             "abort",
             () => {

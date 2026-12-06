@@ -168,3 +168,40 @@ test("httpLiveView negotiates Accept headers, maps HTTP errors, and watchLiveVie
   // After cursor mismatch reset, the reconnect URL must not carry the stale `since` cursor
   assert.equal(seenUrls[seenUrls.length - 1], "http://127.0.0.1:41234/live/items?room=alpha")
 })
+
+test("watchLiveView stops immediately on non-retryable 404/401 SSE errors without looping", async () => {
+  let calls = 0
+  const fakeFetch: typeof fetch = async () => {
+    calls += 1
+    return new Response("not found", { status: 404 })
+  }
+
+  const view = httpLiveView<{ id: string }, { ok: boolean }>(
+    "http://127.0.0.1:41234/live/revoked",
+    { fetch: fakeFetch },
+  )
+
+  const seenErrors: unknown[] = []
+  await new Promise<void>((resolve) => {
+    watchLiveView(
+      view,
+      { id: "gone" },
+      {
+        retryDelayMs: 5,
+        onSnapshot: () => {
+          throw new Error("should not deliver snapshot on 404")
+        },
+        onError: (err) => {
+          seenErrors.push(err)
+          resolve()
+        },
+      },
+    )
+  })
+
+  // Wait briefly to prove no second retry fires
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(calls, 1)
+  assert.equal(seenErrors.length, 1)
+  assert.ok(seenErrors[0] instanceof LiveViewError && seenErrors[0].code === "not_found")
+})

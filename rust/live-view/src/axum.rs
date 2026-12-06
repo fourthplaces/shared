@@ -75,6 +75,10 @@ where
 
 /// Deliver a [`LiveView`] as either a JSON [`crate::Snapshot`] or an SSE [`Frame`] stream
 /// based on the request's `Accept` header.
+///
+/// For SSE streams, awaits the first frame before sending `200 OK text/event-stream` so
+/// immediate auth, refusal, or not-found errors return their real HTTP status (`401`/`403`/`404`)
+/// instead of a silent empty `200 OK` stream that triggers client retry loops.
 pub async fn deliver<Q, S, P>(
     view: impl LiveView<Q, S, P> + 'static,
     query: Q,
@@ -87,7 +91,29 @@ where
     P: Serialize + Send + 'static,
 {
     if wants_stream(headers) {
-        return sse_response(view.watch(query, since));
+        let mut frames = view.watch(query, since);
+        return match frames.next().await {
+            Some(Ok(first)) => {
+                let combined: Frames<S, P> = Box::pin(
+                    futures_util::stream::once(std::future::ready(Ok(first))).chain(frames),
+                );
+                sse_response(combined)
+            }
+            Some(Err(err)) => {
+                let mut response = error_status(err).into_response();
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            None => {
+                let mut response = StatusCode::NO_CONTENT.into_response();
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+        };
     }
 
     let mut response = match view.read(query).await {
