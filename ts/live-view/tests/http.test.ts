@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { LiveViewError, orderedList, type Frame, type Snapshot, type Splice } from "../src/index.ts"
-import { decodeFrame, httpLiveView, serverEvents, watchLiveView } from "../src/http.ts"
+import { httpLiveView, serverEvents, watchLiveView } from "../src/http.ts"
 
 function sseStream(chunks: string[]): Response {
   const encoder = new TextEncoder()
@@ -17,26 +17,39 @@ function sseStream(chunks: string[]): Response {
   })
 }
 
-test("decodeFrame validates all four wire frame variants and rejects malformed frames", () => {
-  assert.deepEqual(decodeFrame('{"type":"replace","cursor":"c1","value":[1]}'), {
-    type: "replace",
-    cursor: "c1",
-    value: [1],
+test("httpLiveView validates all four wire frame variants and rejects malformed frames", async () => {
+  const validFrames = [
+    '{"type":"replace","cursor":"c1","value":[1]}',
+    '{"type":"patch","base":"c1","cursor":"c2","patch":[]}',
+    '{"type":"unchanged","cursor":"c2"}',
+    '{"type":"revoke"}',
+  ]
+  const validView = httpLiveView<Record<string, never>, number[], unknown[]>("http://local/v", {
+    fetch: async () => sseStream(validFrames.map((f) => `data: ${f}\n\n`)),
   })
-  assert.deepEqual(decodeFrame('{"type":"patch","base":"c1","cursor":"c2","patch":[]}'), {
-    type: "patch",
-    base: "c1",
-    cursor: "c2",
-    patch: [],
-  })
-  assert.deepEqual(decodeFrame('{"type":"unchanged","cursor":"c2"}'), {
-    type: "unchanged",
-    cursor: "c2",
-  })
-  assert.deepEqual(decodeFrame('{"type":"revoke"}'), { type: "revoke" })
+  const received: Frame<number[], unknown[]>[] = []
+  for await (const frame of validView.watch({})) {
+    received.push(frame)
+  }
+  assert.deepEqual(received, [
+    { type: "replace", cursor: "c1", value: [1] },
+    { type: "patch", base: "c1", cursor: "c2", patch: [] },
+    { type: "unchanged", cursor: "c2" },
+    { type: "revoke" },
+  ])
 
   for (const bad of ["not-json", "{}", '{"type":"replace","cursor":"c1"}', '{"type":"patch","cursor":"c2","patch":[]}']) {
-    assert.throws(() => decodeFrame(bad), (err: unknown) => err instanceof LiveViewError && err.code === "refused")
+    const badView = httpLiveView<Record<string, never>, number[], unknown[]>("http://local/v", {
+      fetch: async () => sseStream([`data: ${bad}\n\n`]),
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of badView.watch({})) {
+          // expect refusal before yielding
+        }
+      },
+      (err: unknown) => err instanceof LiveViewError && err.code === "refused",
+    )
   }
 })
 

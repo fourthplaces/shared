@@ -80,7 +80,7 @@ async function get(
 }
 
 /** Decode and strictly validate a JSON-encoded `Frame<S, P>` matching `rust/live-view`. */
-export function decodeFrame<S, P = never>(data: string): Frame<S, P> {
+function decodeFrame<S, P = never>(data: string): Frame<S, P> {
   let frame: unknown
   try {
     frame = JSON.parse(data)
