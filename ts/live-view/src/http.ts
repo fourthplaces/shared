@@ -80,7 +80,7 @@ async function get(
 }
 
 /** Decode and strictly validate a JSON-encoded `Frame<S, P>` matching `rust/live-view`. */
-export function decodeFrame<S, P = never>(data: string): Frame<S, P> {
+function decodeFrame<S, P = never>(data: string): Frame<S, P> {
   let frame: unknown
   try {
     frame = JSON.parse(data)
@@ -249,6 +249,7 @@ export function watchLiveView<Q, S, P = never>(
 
   void (async () => {
     let current: Snapshot<S> | undefined
+    let hadDeliveredSnapshot = false
     let consecutiveFailures = 0
     while (!controller.signal.aborted) {
       let resetRequested = false
@@ -262,9 +263,19 @@ export function watchLiveView<Q, S, P = never>(
           const applied = reduceFrame(current, frame, view.apply)
           if (applied.kind === "ready") {
             current = applied.snapshot
-            options.onSnapshot(applied.snapshot)
+            hadDeliveredSnapshot = true
+            try {
+              options.onSnapshot(applied.snapshot)
+            } catch (cbErr) {
+              options.onError?.(cbErr)
+              return
+            }
           } else if (applied.kind === "revoked") {
-            options.onRevoked?.()
+            try {
+              options.onRevoked?.()
+            } catch (cbErr) {
+              options.onError?.(cbErr)
+            }
             return
           } else {
             current = undefined
@@ -275,6 +286,12 @@ export function watchLiveView<Q, S, P = never>(
       } catch (err) {
         if (controller.signal.aborted) return
         if (err instanceof LiveViewError && !err.retryable) {
+          if (
+            (err.code === "not_found" || err.code === "refused") &&
+            (current !== undefined || hadDeliveredSnapshot)
+          ) {
+            options.onRevoked?.()
+          }
           options.onError?.(err)
           return
         }
@@ -287,15 +304,15 @@ export function watchLiveView<Q, S, P = never>(
         // Full-range jitter in [0.5x, 1.0x] prevents synchronized reconnect thundering herds.
         const jitteredDelay = Math.max(1, Math.round(expDelay * (0.5 + Math.random() * 0.5)))
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, jitteredDelay)
-          controller.signal.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer)
-              resolve()
-            },
-            { once: true },
-          )
+          const onAbort = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+          const timer = setTimeout(() => {
+            controller.signal.removeEventListener("abort", onAbort)
+            resolve()
+          }, jitteredDelay)
+          controller.signal.addEventListener("abort", onAbort, { once: true })
         })
       }
     }
