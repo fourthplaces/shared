@@ -82,6 +82,12 @@ async function get(
   throw new LiveViewError("refused")
 }
 
+function decodeTruncated(raw: unknown): boolean | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw === "boolean") return raw ? true : undefined
+  throw new LiveViewError("refused")
+}
+
 /** Decode and strictly validate a JSON-encoded `Frame<S, P>` matching `rust/live-view`. */
 function decodeFrame<S, P = never>(data: string): Frame<S, P> {
   let frame: unknown
@@ -96,10 +102,16 @@ function decodeFrame<S, P = never>(data: string): Frame<S, P> {
       const cursor = frame.cursor
       if (frame.type === "unchanged") return { type: "unchanged", cursor }
       if (frame.type === "replace" && Object.hasOwn(frame, "value")) {
-        return { type: "replace", cursor, value: frame.value as S }
+        const truncated = decodeTruncated(frame.truncated)
+        return truncated
+          ? { type: "replace", cursor, value: frame.value as S, truncated: true }
+          : { type: "replace", cursor, value: frame.value as S }
       }
       if (frame.type === "patch" && typeof frame.base === "string" && Object.hasOwn(frame, "patch")) {
-        return { type: "patch", base: frame.base, cursor, patch: frame.patch as P }
+        const truncated = decodeTruncated(frame.truncated)
+        return truncated
+          ? { type: "patch", base: frame.base, cursor, patch: frame.patch as P, truncated: true }
+          : { type: "patch", base: frame.base, cursor, patch: frame.patch as P }
       }
     }
   }
@@ -225,7 +237,10 @@ export function httpLiveView<Q extends { [K in keyof Q]: QueryParam }, S, P = ne
       if (!isRecord(snapshot) || typeof snapshot.cursor !== "string" || !Object.hasOwn(snapshot, "value")) {
         throw new LiveViewError("refused")
       }
-      return snapshot as Snapshot<S>
+      const truncated = decodeTruncated(snapshot.truncated)
+      return truncated
+        ? { cursor: snapshot.cursor, value: snapshot.value as S, truncated: true }
+        : { cursor: snapshot.cursor, value: snapshot.value as S }
     },
     async *watch(query, { since, signal } = {}) {
       for await (const event of serverEvents(address(query, since), {

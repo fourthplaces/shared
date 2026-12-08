@@ -55,3 +55,30 @@ test("removing an earlier sibling leaves surviving nodes in place", () => {
   assert.deepEqual(patch,[{type:"remove",id:"a"}])
   assert.deepEqual(codec.apply(before,patch),after)
 })
+
+test("reduceFrame propagates truncated on replace and patch, preserves on unchanged, and omits when false", () => {
+  const codec = orderedList<number>((n) => n)
+  const r1 = reduceFrame(undefined, { type: "replace", cursor: "c1", value: [1, 2], truncated: true })
+  assert.deepEqual(r1, { kind: "ready", snapshot: { cursor: "c1", value: [1, 2], truncated: true } })
+
+  assert.equal(r1.kind, "ready")
+  const r2 = reduceFrame(r1.snapshot, { type: "unchanged", cursor: "c2" })
+  assert.deepEqual(r2, { kind: "ready", snapshot: { cursor: "c2", value: [1, 2], truncated: true } })
+
+  assert.equal(r2.kind, "ready")
+  const r3 = reduceFrame(
+    r2.snapshot,
+    { type: "patch", base: "c2", cursor: "c3", patch: codec.diff([1, 2], [1, 2, 3])!, truncated: false },
+    codec.apply,
+  )
+  assert.deepEqual(r3, { kind: "ready", snapshot: { cursor: "c3", value: [1, 2, 3] } })
+  assert.equal(r3.kind, "ready")
+  assert.equal("truncated" in r3.snapshot, false)
+
+  const r4 = reduceFrame(
+    r3.snapshot,
+    { type: "patch", base: "c3", cursor: "c4", patch: codec.diff([1, 2, 3], [1, 2, 3, 4])!, truncated: true },
+    codec.apply,
+  )
+  assert.deepEqual(r4, { kind: "ready", snapshot: { cursor: "c4", value: [1, 2, 3, 4], truncated: true } })
+})
