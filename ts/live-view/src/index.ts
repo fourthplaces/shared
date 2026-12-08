@@ -3,10 +3,10 @@ export { orderedList, textSplice, treePatch } from "./codecs.ts"
 export type { Codec, Splice, TextSplice, TreeNode, TreeOp } from "./codecs.ts"
 
 export type Cursor = string
-export type Snapshot<S> = { cursor: Cursor; value: S }
+export type Snapshot<S> = { cursor: Cursor; value: S; truncated?: boolean }
 export type Frame<S, P = never> =
-  | { type: "replace"; cursor: Cursor; value: S }
-  | { type: "patch"; base: Cursor; cursor: Cursor; patch: P }
+  | { type: "replace"; cursor: Cursor; value: S; truncated?: boolean }
+  | { type: "patch"; base: Cursor; cursor: Cursor; patch: P; truncated?: boolean }
   | { type: "unchanged"; cursor: Cursor }
   | { type: "revoke" }
 
@@ -22,16 +22,19 @@ export class LiveViewError extends Error {
   get retryable() { return this.code === "transport" }
 }
 export type Applied<S> = { kind: "ready"; snapshot: Snapshot<S> } | { kind: "revoked" | "reset" }
+function snapshotOf<S>(cursor: Cursor, value: S, truncated?: boolean): Snapshot<S> {
+  return truncated ? { cursor, value, truncated: true } : { cursor, value }
+}
 export function reduceFrame<S,P>(current: Snapshot<S> | undefined, frame: Frame<S,P>, apply?: Codec<S,P>["apply"]): Applied<S> {
   switch (frame.type) {
-    case "replace": return { kind: "ready", snapshot: { value: frame.value, cursor: frame.cursor } }
+    case "replace": return { kind: "ready", snapshot: snapshotOf(frame.cursor, frame.value, frame.truncated) }
     case "revoke": return { kind: "revoked" }
-    case "unchanged": return current ? { kind: "ready", snapshot: { ...current, cursor: frame.cursor } } : { kind: "reset" }
+    case "unchanged": return current ? { kind: "ready", snapshot: snapshotOf(frame.cursor, current.value, current.truncated) } : { kind: "reset" }
     case "patch": {
       if (current?.cursor === frame.cursor) return { kind: "ready", snapshot: current }
       if (!current || current.cursor !== frame.base) return { kind: "reset" }
       const value = apply?.(current.value, frame.patch)
-      return value === undefined ? { kind: "reset" } : { kind: "ready", snapshot: { value, cursor: frame.cursor } }
+      return value === undefined ? { kind: "reset" } : { kind: "ready", snapshot: snapshotOf(frame.cursor, value, frame.truncated) }
     }
   }
 }

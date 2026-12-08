@@ -294,3 +294,62 @@ test("httpLiveView preserves URL fragments, handles bare SSE event reset, captiv
   assert.equal(revokedCalls, 1)
   assert.ok(errors.some((e) => e instanceof Error && e.message === "callback boom"))
 })
+
+test("httpLiveView preserves boolean truncated on snapshots and frames and refuses non-boolean truncated", async () => {
+  const view = httpLiveView<Record<string, never>, number[], unknown[]>("http://local/v", {
+    fetch: async (_input, init) => {
+      const accept = new Headers(init?.headers).get("accept")
+      if (accept === "application/json") {
+        return new Response(JSON.stringify({ cursor: "c1", value: [1, 2], truncated: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return sseStream([
+        'data: {"type":"replace","cursor":"c1","value":[1,2],"truncated":true}\n\n',
+        'data: {"type":"patch","base":"c1","cursor":"c2","patch":[],"truncated":true}\n\n',
+        'data: {"type":"patch","base":"c2","cursor":"c3","patch":[],"truncated":false}\n\n',
+        'data: {"type":"revoke"}\n\n',
+      ])
+    },
+  })
+
+  const snap = await view.read({})
+  assert.deepEqual(snap, { cursor: "c1", value: [1, 2], truncated: true })
+
+  const frames: Frame<number[], unknown[]>[] = []
+  for await (const frame of view.watch({})) frames.push(frame)
+  assert.deepEqual(frames, [
+    { type: "replace", cursor: "c1", value: [1, 2], truncated: true },
+    { type: "patch", base: "c1", cursor: "c2", patch: [], truncated: true },
+    { type: "patch", base: "c2", cursor: "c3", patch: [] },
+    { type: "revoke" },
+  ])
+
+  for (const bad of ['"yes"', "1", "null"]) {
+    const badSnapView = httpLiveView<Record<string, never>, number[]>("http://local/v", {
+      fetch: async () =>
+        new Response(`{"cursor":"c1","value":[1],"truncated":${bad}}`, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    })
+    await assert.rejects(
+      () => badSnapView.read({}),
+      (err: unknown) => err instanceof LiveViewError && err.code === "refused",
+    )
+
+    const badFrameView = httpLiveView<Record<string, never>, number[], unknown[]>("http://local/v", {
+      fetch: async () =>
+        sseStream([`data: {"type":"replace","cursor":"c1","value":[1],"truncated":${bad}}\n\n`]),
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of badFrameView.watch({})) {
+          // expect refusal before yielding
+        }
+      },
+      (err: unknown) => err instanceof LiveViewError && err.code === "refused",
+    )
+  }
+})
