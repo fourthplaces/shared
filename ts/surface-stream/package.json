@@ -1,0 +1,25 @@
+{
+  "name": "@fourthplaces/surface-stream",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Domain-free 12-byte binary WebSocket surface stream wire codec and WebCodecs + lossless PNG canvas decoder.",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
+  }
+}

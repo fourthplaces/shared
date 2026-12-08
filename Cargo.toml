@@ -12,6 +12,7 @@ members = [
     "rust/durable/derive",
     "rust/keyframe",
     "rust/live-view",
+    "rust/surface-stream",
     "rust/trace-export",
 ]
 exclude = [

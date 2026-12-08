@@ -1,0 +1,17 @@
+[package]
+name = "surface-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+description = "Domain-free 12-byte binary WebSocket surface stream wire protocol and embedded macOS VideoToolbox/Network Swift core."
+
+[lib]
+name = "surface_stream"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
