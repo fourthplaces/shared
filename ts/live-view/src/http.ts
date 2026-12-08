@@ -85,7 +85,7 @@ async function get(
 function decodeTruncated(raw: unknown): boolean | undefined {
   if (raw === undefined) return undefined
   if (typeof raw === "boolean") return raw ? true : undefined
-  throw new LiveViewError("refused")
+  throw new LiveViewError("transport")
 }
 
 /** Decode and strictly validate a JSON-encoded `Frame<S, P>` matching `rust/live-view`. */
@@ -94,7 +94,7 @@ function decodeFrame<S, P = never>(data: string): Frame<S, P> {
   try {
     frame = JSON.parse(data)
   } catch {
-    throw new LiveViewError("refused")
+    throw new LiveViewError("transport")
   }
   if (isRecord(frame)) {
     if (frame.type === "revoke") return { type: "revoke" }
@@ -115,7 +115,7 @@ function decodeFrame<S, P = never>(data: string): Frame<S, P> {
       }
     }
   }
-  throw new LiveViewError("refused")
+  throw new LiveViewError("transport")
 }
 
 async function* lines(body: ReadableStream<Uint8Array>, signal?: AbortSignal) {
@@ -232,10 +232,10 @@ export function httpLiveView<Q extends { [K in keyof Q]: QueryParam }, S, P = ne
       try {
         snapshot = JSON.parse(text)
       } catch {
-        throw new LiveViewError("refused")
+        throw new LiveViewError("transport")
       }
       if (!isRecord(snapshot) || typeof snapshot.cursor !== "string" || !Object.hasOwn(snapshot, "value")) {
-        throw new LiveViewError("refused")
+        throw new LiveViewError("transport")
       }
       const truncated = decodeTruncated(snapshot.truncated)
       return truncated

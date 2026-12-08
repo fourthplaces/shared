@@ -45,10 +45,10 @@ test("httpLiveView validates all four wire frame variants and rejects malformed 
     await assert.rejects(
       async () => {
         for await (const _ of badView.watch({})) {
-          // expect refusal before yielding
+          // expect retryable transport error before yielding
         }
       },
-      (err: unknown) => err instanceof LiveViewError && err.code === "refused",
+      (err: unknown) => err instanceof LiveViewError && err.code === "transport" && err.retryable,
     )
   }
 })
@@ -336,7 +336,7 @@ test("httpLiveView preserves boolean truncated on snapshots and frames and refus
     })
     await assert.rejects(
       () => badSnapView.read({}),
-      (err: unknown) => err instanceof LiveViewError && err.code === "refused",
+      (err: unknown) => err instanceof LiveViewError && err.code === "transport" && err.retryable,
     )
 
     const badFrameView = httpLiveView<Record<string, never>, number[], unknown[]>("http://local/v", {
@@ -346,10 +346,10 @@ test("httpLiveView preserves boolean truncated on snapshots and frames and refus
     await assert.rejects(
       async () => {
         for await (const _ of badFrameView.watch({})) {
-          // expect refusal before yielding
+          // expect retryable transport error before yielding
         }
       },
-      (err: unknown) => err instanceof LiveViewError && err.code === "refused",
+      (err: unknown) => err instanceof LiveViewError && err.code === "transport" && err.retryable,
     )
   }
 })
