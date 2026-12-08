@@ -1,0 +1,26 @@
+[package]
+name = "collab-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+description = "Domain-free localhost security guard, hierarchical token-fenced lease table, and compile-time proof-token identity with cascade revocation."
+
+[features]
+default = []
+revocation = ["dep:tokio"]
+
+[lib]
+name = "collab_guard"
+path = "src/lib.rs"
+
+[dependencies]
+getrandom = "0.2"
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+
+[lints]
+workspace = true

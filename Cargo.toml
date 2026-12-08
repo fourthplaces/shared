@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "rust/clock",
+    "rust/collab-guard",
     "rust/durable",
     "rust/durable/derive",
     "rust/keyframe",
