@@ -7,6 +7,7 @@ Shared, domain-free libraries used across Fourth Places repositories (`rootsigna
 - `rust/` — Rust workspace (`Cargo.toml` at repo root)
   - `rust/clock` — one source of time (`Clock`, `Time`, testkit clocks)
   - `rust/durable` (+ `rust/durable/derive`) — generic Postgres durable job execution, chaining, and replay
+  - `rust/keyframe` — domain-free anchored keyframes, non-collapsing invariants, signed decisions, and capacity-bounded window selection for append-only streams
   - `rust/live-view` — live snapshot + patch stream protocol (Rust host, codecs, and optional `axum` HTTP/SSE delivery adapter)
   - `rust/trace-export` — OTLP tracing export layer
 - `ts/` — npm workspace (`package.json` at repo root)

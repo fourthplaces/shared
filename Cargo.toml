@@ -4,6 +4,7 @@ members = [
     "rust/clock",
     "rust/durable",
     "rust/durable/derive",
+    "rust/keyframe",
     "rust/live-view",
     "rust/trace-export",
 ]
