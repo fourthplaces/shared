@@ -1,0 +1,16 @@
+error[E0277]: the trait bound `budget::MeteredFailure<u8>: budget::Metered` is not satisfied
+ --> tests/ui/both_kinds_is_not_a_blanket.rs:3:33
+  |
+3 | fn main() { assert_repeatable::<MeteredFailure<u8>>(); }
+  |                                 ^^^^^^^^^^^^^^^^^^ the trait `budget::Metered` is not implemented for `budget::MeteredFailure<u8>`
+  |
+help: the trait `budget::Metered` is implemented for `MeteredReply<T>`
+ --> src/cost.rs
+  |
+  | impl<T> Metered for MeteredReply<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `assert_repeatable`
+ --> tests/ui/both_kinds_is_not_a_blanket.rs:2:25
+  |
+2 | fn assert_repeatable<T: Metered<Kind = Repeatable>>() {}
+  |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `assert_repeatable`

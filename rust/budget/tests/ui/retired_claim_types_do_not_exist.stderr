@@ -1,0 +1,15 @@
+error[E0432]: unresolved imports `budget::ledger::Funding`, `budget::ledger::MeterSeen`, `budget::ledger::MeteredPayer`, `budget::ledger::Restart`
+ --> tests/ui/retired_claim_types_do_not_exist.rs:3:22
+  |
+3 | use budget::ledger::{Funding, MeterSeen, MeteredPayer, Restart};
+  |                      ^^^^^^^  ^^^^^^^^^  ^^^^^^^^^^^^  ^^^^^^^ no `Restart` in `ledger`
+  |                      |        |          |
+  |                      |        |          no `MeteredPayer` in `ledger`
+  |                      |        no `MeterSeen` in `ledger`
+  |                      no `Funding` in `ledger`
+  |
+help: a similar name exists in the module
+  |
+3 - use budget::ledger::{Funding, MeterSeen, MeteredPayer, Restart};
+3 + use budget::ledger::{Pending, MeterSeen, MeteredPayer, Restart};
+  |

@@ -1,0 +1,12 @@
+error[E0597]: `per_attempt` does not live long enough
+ --> tests/ui/allowance_key_named_takes_a_literal.rs:4:33
+  |
+3 |     let per_attempt = format!("search-{}", uuid::Uuid::new_v4());
+  |         ----------- binding `per_attempt` declared here
+4 |     let _ = AllowanceKey::named(&per_attempt);
+  |             --------------------^^^^^^^^^^^^-
+  |             |                   |
+  |             |                   borrowed value does not live long enough
+  |             argument requires that `per_attempt` is borrowed for `'static`
+5 | }
+  | - `per_attempt` dropped here while still borrowed

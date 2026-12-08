@@ -1,0 +1,13 @@
+error[E0053]: method `cost` has an incompatible type for trait
+ --> tests/ui/cost_of_a_reply_cannot_be_a_fail_cost.rs:3:43
+  |
+3 | impl MeteredErr for E { fn cost(&self) -> CallCost { CallCost::free() } }
+  |                                           ^^^^^^^^ expected `FailCost`, found `budget::CallCost`
+  |
+  = note: expected signature `fn(&E) -> FailCost`
+             found signature `fn(&E) -> budget::CallCost`
+help: change the output type to match the trait
+  |
+3 - impl MeteredErr for E { fn cost(&self) -> CallCost { CallCost::free() } }
+3 + impl MeteredErr for E { fn cost(&self) -> FailCost { CallCost::free() } }
+  |

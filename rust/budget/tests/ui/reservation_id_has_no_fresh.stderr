@@ -1,0 +1,16 @@
+error[E0599]: no associated function or constant named `fresh` found for struct `budget::ReservationId` in the current scope
+ --> tests/ui/reservation_id_has_no_fresh.rs:2:36
+  |
+2 | fn main() { let _ = ReservationId::fresh(); }
+  |                                    ^^^^^ associated function or constant not found in `budget::ReservationId`
+  |
+note: if you're trying to build a new `budget::ReservationId` consider using one of the following associated functions:
+      budget::ReservationId::for_new_row
+      budget::ReservationId::from_uuid
+ --> src/ids.rs
+  |
+  |     pub fn for_new_row() -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_uuid(u: Uuid) -> Result<Self, BadValue> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,20 @@
+error[E0599]: no associated function or constant named `at_price` found for struct `budget::FailCost` in the current scope
+ --> tests/ui/fail_cost_has_no_at_price.rs:2:31
+  |
+2 | fn main() { let _ = FailCost::at_price(Price::lit("1")); }
+  |                               ^^^^^^^^ associated function or constant not found in `budget::FailCost`
+  |
+note: if you're trying to build a new `budget::FailCost` consider using one of the following associated functions:
+      budget::FailCost::stated
+      budget::FailCost::not_acted_on
+      budget::FailCost::unknown
+ --> src/cost.rs
+  |
+  |     pub fn stated(u: Usd) -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn not_acted_on(proof: NotActedOn) -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn unknown() -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,66 @@
+error[E0277]: expected an `FnOnce(budget::Spend)` closure, found `Usd`
+ --> tests/ui/with_work_has_no_cap_parameter.rs:5:30
+  |
+5 |     let _ = a.with_work(key, Usd::dollars(5), async |_spend| ()).await;
+  |               ---------      ^^^^^^^^^^^^^^^ expected an `FnOnce(budget::Spend)` closure, found `Usd`
+  |               |
+  |               required by a bound introduced by this call
+  |
+  = help: the trait `FnOnce(budget::Spend)` is not implemented for `Usd`
+note: required by a bound in `budget::ledger::Allowance::with_work`
+ --> src/cap/run.rs
+  |
+  |     pub async fn with_work<R, Fut>(
+  |                  --------- required by a bound in this associated function
+...
+  |         f: impl FnOnce(Spend) -> Fut,
+  |                 ^^^^^^^^^^^^^^^^^^^^ required by this bound in `Allowance::with_work`
+
+error[E0061]: this method takes 2 arguments but 3 arguments were supplied
+ --> tests/ui/with_work_has_no_cap_parameter.rs:5:15
+  |
+5 |     let _ = a.with_work(key, Usd::dollars(5), async |_spend| ()).await;
+  |               ^^^^^^^^^                       ----------------- unexpected argument #3 of type `{async closure@$DIR/tests/ui/with_work_has_no_cap_parameter.rs:5:47: 5:61}`
+  |
+note: method defined here
+ --> src/cap/run.rs
+  |
+  |     pub async fn with_work<R, Fut>(
+  |                  ^^^^^^^^^
+help: remove the extra argument
+  |
+5 -     let _ = a.with_work(key, Usd::dollars(5), async |_spend| ()).await;
+5 +     let _ = a.with_work(key, Usd::dollars(5)).await;
+  |
+
+error[E0277]: expected an `FnOnce(budget::Spend)` closure, found `Usd`
+ --> tests/ui/with_work_has_no_cap_parameter.rs:5:13
+  |
+5 |     let _ = a.with_work(key, Usd::dollars(5), async |_spend| ()).await;
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected an `FnOnce(budget::Spend)` closure, found `Usd`
+  |
+  = help: the trait `FnOnce(budget::Spend)` is not implemented for `Usd`
+note: required by a bound in `budget::ledger::Allowance::with_work`
+ --> src/cap/run.rs
+  |
+  |     pub async fn with_work<R, Fut>(
+  |                  --------- required by a bound in this associated function
+...
+  |         f: impl FnOnce(Spend) -> Fut,
+  |                 ^^^^^^^^^^^^^^^^^^^^ required by this bound in `Allowance::with_work`
+
+error[E0277]: expected an `FnOnce(budget::Spend)` closure, found `Usd`
+ --> tests/ui/with_work_has_no_cap_parameter.rs:5:66
+  |
+5 |     let _ = a.with_work(key, Usd::dollars(5), async |_spend| ()).await;
+  |                                                                  ^^^^^ expected an `FnOnce(budget::Spend)` closure, found `Usd`
+  |
+  = help: the trait `FnOnce(budget::Spend)` is not implemented for `Usd`
+note: required by a bound in `budget::ledger::Allowance::with_work`
+ --> src/cap/run.rs
+  |
+  |     pub async fn with_work<R, Fut>(
+  |                  --------- required by a bound in this associated function
+...
+  |         f: impl FnOnce(Spend) -> Fut,
+  |                 ^^^^^^^^^^^^^^^^^^^^ required by this bound in `Allowance::with_work`

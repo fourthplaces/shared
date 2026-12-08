@@ -1,0 +1,35 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/call_cost_tuple_constructor.rs:2:21
+  |
+2 | fn main() { let _ = CallCost(todo!()); }
+  |                     ^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/cost.rs
+  |
+  | pub struct CallCost(CallRepr);
+  |                     ^^^^^^^^ private field
+help: you might have meant to use an associated function to build this type
+  |
+2 - fn main() { let _ = CallCost(todo!()); }
+2 + fn main() { let _ = CallCost::stated(_); }
+  |
+2 - fn main() { let _ = CallCost(todo!()); }
+2 + fn main() { let _ = CallCost::at_price(_); }
+  |
+2 - fn main() { let _ = CallCost(todo!()); }
+2 + fn main() { let _ = CallCost::free(); }
+  |
+2 - fn main() { let _ = CallCost(todo!()); }
+2 + fn main() { let _ = CallCost::unknown(); }
+  |
+
+warning: unreachable call
+ --> tests/ui/call_cost_tuple_constructor.rs:2:21
+  |
+2 | fn main() { let _ = CallCost(todo!()); }
+  |                     ^^^^^^^^ ------- any code following this expression is unreachable
+  |                     |
+  |                     unreachable call
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default

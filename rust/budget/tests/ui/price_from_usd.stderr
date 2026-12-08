@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `Price: From<Usd>` is not satisfied
+ --> tests/ui/price_from_usd.rs:1:60
+  |
+1 | fn main() { let _: budget::Price = budget::Usd::dollars(1).into(); }
+  |                                                            ^^^^ the trait `From<Usd>` is not implemented for `Price`
+  |
+  = note: required for `Usd` to implement `Into<Price>`

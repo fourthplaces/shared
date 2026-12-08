@@ -1,0 +1,20 @@
+[package]
+name = "ai-client-derive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+description = "The `Choices` derive for `ai-client`: one list of option keys for Jev, the fallback's schema and the decoder."
+
+[lib]
+name = "ai_client_derive"
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true }
+
+[lints]
+workspace = true

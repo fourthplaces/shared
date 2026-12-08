@@ -1,0 +1,22 @@
+error[E0080]: evaluation panicked: NotActedOn::documented: the source of the claim is empty
+ --> tests/ui/not_acted_on_names_its_source_in_a_const.rs:2:27
+  |
+2 | const PROOF: NotActedOn = NotActedOn::documented("a vendor", "");
+  |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `PROOF` failed inside this call
+  |
+note: inside `budget::NotActedOn::documented`
+ --> $RUST/core/src/panic.rs
+  |
+  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: src/cost.rs
+  |
+  |             panic!("NotActedOn::documented: the source of the claim is empty");
+  |             ------------------------------------------------------------------ in this macro invocation
+
+note: erroneous constant encountered
+ --> tests/ui/not_acted_on_names_its_source_in_a_const.rs:3:21
+  |
+3 | fn main() { let _ = PROOF; }
+  |                     ^^^^^

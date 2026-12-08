@@ -1,0 +1,59 @@
+error[E0271]: type mismatch resolving `<Sms as Metered>::Kind == Repeatable`
+ --> tests/ui/pay_on_an_effect.rs:6:35
+  |
+6 | async fn f(s: &Spend) { let _ = s.pay(P, || async { Ok::<Sms, E>(Sms) }).await; }
+  |                                   ^^^ type mismatch resolving `<Sms as Metered>::Kind == Repeatable`
+  |
+note: expected this to be `Repeatable`
+ --> tests/ui/pay_on_an_effect.rs:3:36
+  |
+3 | impl Metered for Sms { type Kind = Effect; fn cost(&self) -> CallCost { CallCost::free() } }
+  |                                    ^^^^^^
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         T: Metered<Kind = Repeatable> + Send + 'static,
+  |                    ^^^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0271]: type mismatch resolving `<Sms as Metered>::Kind == Repeatable`
+ --> tests/ui/pay_on_an_effect.rs:6:33
+  |
+6 | async fn f(s: &Spend) { let _ = s.pay(P, || async { Ok::<Sms, E>(Sms) }).await; }
+  |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ type mismatch resolving `<Sms as Metered>::Kind == Repeatable`
+  |
+note: expected this to be `Repeatable`
+ --> tests/ui/pay_on_an_effect.rs:3:36
+  |
+3 | impl Metered for Sms { type Kind = Effect; fn cost(&self) -> CallCost { CallCost::free() } }
+  |                                    ^^^^^^
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         T: Metered<Kind = Repeatable> + Send + 'static,
+  |                    ^^^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0271]: type mismatch resolving `<Sms as Metered>::Kind == Repeatable`
+ --> tests/ui/pay_on_an_effect.rs:6:74
+  |
+6 | async fn f(s: &Spend) { let _ = s.pay(P, || async { Ok::<Sms, E>(Sms) }).await; }
+  |                                                                          ^^^^^ type mismatch resolving `<Sms as Metered>::Kind == Repeatable`
+  |
+note: expected this to be `Repeatable`
+ --> tests/ui/pay_on_an_effect.rs:3:36
+  |
+3 | impl Metered for Sms { type Kind = Effect; fn cost(&self) -> CallCost { CallCost::free() } }
+  |                                    ^^^^^^
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         T: Metered<Kind = Repeatable> + Send + 'static,
+  |                    ^^^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`

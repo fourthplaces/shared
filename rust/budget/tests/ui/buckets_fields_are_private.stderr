@@ -1,0 +1,11 @@
+error[E0609]: no field `stated` on type `&Buckets`
+ --> tests/ui/buckets_fields_are_private.rs:2:31
+  |
+2 | fn f(b: &Buckets) { let _ = b.stated; let _ = b.0; }
+  |                               ^^^^^^ unknown field
+
+error[E0609]: no field `0` on type `&Buckets`
+ --> tests/ui/buckets_fields_are_private.rs:2:49
+  |
+2 | fn f(b: &Buckets) { let _ = b.stated; let _ = b.0; }
+  |                                                 ^ unknown field

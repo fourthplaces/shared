@@ -1,0 +1,39 @@
+rules: ok=Some(Clear) sus=Some(Suspicious) bad=Some(Block)
+decisions: ok=Some(Approve) sus=Some(Decline) bad=Some(Decline)
+1. model prompt bump (epoch 2), model redraws the same band for t_sus:
+  model row itself: AttestorChanged
+  analyst row: CURRENT
+  decision t_sus: CURRENT
+  decision t_ok (model never ran) via function: CURRENT
+2. model changes its mind (Low) -> analyst stale, decision stale:
+  analyst row: BasisChanged
+3. blocklist edit adds 'electronics' but label NOT moved (r1):
+  rules t_sus: BasisChanged
+  rules t_ok when an unrelated merchant is added... (grocer!): BasisChanged
+  rules t_ok when an irrelevant merchant is added (answer would be the same): BasisChanged
+4. day rolls over (velocity window state):
+  rules t_ok next day: BasisChanged
+5. rules function bump '1'->'2' with identical behaviour:
+  rules t_ok under v2: AttestorChanged
+  decision t_ok after rules v2 same verdict: CURRENT
+   rules attestation role equal across v1/v2 -> early cutoff holds: true
+6. analyst playbook bump: 
+  analyst row under playbook-8: AttestorChanged
+   decision t_sus under new analyst role (analyst answer absent now):
+  decision t_sus with analyst None: BasisChanged
+7. person agrees with model: analyst said Fraud while model said High; now model attestation replaced by human-only path
+  manual row after model prompt bump: CURRENT
+8. the cascade is the `decide` function over the Decision question (no composite constructor): a model bump does not touch a txn the model never ran for
+  decision row for t_ok (rules-only), nothing moved: CURRENT
+  decision row for t_ok after MODEL prompt bump (model never ran for it): CURRENT
+9. attestor hygiene: swapped args to human()
+   swapped analyst id == real analyst id? false
+   identity json: {"kind":"human","origin":"fraud","labeller":"analyst:eve","guidelines":"playbook-7"}
+10. two models drawn: draws differ, digest differ; which one the analyst saw
+   same input true same attestor true digests differ true
+  analyst (saw High) checked against Medium draw: BasisChanged
+11. same txn id after reordering flags? true
+    channel Card{4242} vs Wallet differ? true
+12. miswired whole-Attestation: decision for t_ok resting on the model's answer about t_sus
+   ask REFUSED (permanent=true): no attestation was produced, and asking again will not change that: the answer held in `model` is about in1:6d82993e9ceaec6dc2170f73ef3d8d90fdbf4159799dec1a76b5590fae4f63c0, but this question says it is about in1:815ab063a5384b2fd03349351479c4e3e30feac3760f6cc167407decb445a49b
+   InputId::of REFUSED, so there is no row key to look up: the answer held in `model` is about in1:6d82993e9ceaec6dc2170f73ef3d8d90fdbf4159799dec1a76b5590fae4f63c0, but this question says it is about in1:815ab063a5384b2fd03349351479c4e3e30feac3760f6cc167407decb445a49b

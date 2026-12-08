@@ -1,0 +1,33 @@
+error[E0277]: `Floor` doesn't implement `std::fmt::Display`
+ --> tests/ui/floor_has_no_display_and_no_add.rs:4:22
+  |
+4 |     let _ = format!("{floor}");
+  |                      ^^^^^^^ `Floor` cannot be formatted with the default formatter
+  |
+  = help: the trait `std::fmt::Display` is not implemented for `Floor`
+  = note: in format strings you may be able to use `{:?}` (or {:#?} for pretty-print) instead
+
+error[E0369]: cannot add `Ceiling` to `Floor`
+ --> tests/ui/floor_has_no_display_and_no_add.rs:5:19
+  |
+5 |     let _ = floor + ceiling;
+  |             ----- ^ ------- Ceiling
+  |             |
+  |             Floor
+  |
+note: `Floor` does not implement `Add<Ceiling>`
+ --> src/reads.rs
+  |
+  | pub struct Floor(Usd);
+  | ^^^^^^^^^^^^^^^^ `Floor` is defined in another crate
+
+error[E0308]: mismatched types
+ --> tests/ui/floor_has_no_display_and_no_add.rs:6:30
+  |
+6 |     let (a, _): (Usd, Usd) = Sum::Final { total: Usd::ZERO, listed: Usd::ZERO }.bounds();
+  |                 ----------   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `(Usd, Usd)`, found `(Floor, Ceiling)`
+  |                 |
+  |                 expected due to this
+  |
+  = note: expected tuple `(budget::Usd, budget::Usd)`
+             found tuple `(Floor, Ceiling)`

@@ -1,0 +1,22 @@
+[package]
+name = "attest-derive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.78"
+description = "Derives for `attest`: every field of a question is accounted for."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+# The same two crates as `attest`: a kind label is checked at expansion, so a bad one is a compile error.
+unicode-security.workspace = true
+unicode-normalization.workspace = true
+syn = { workspace = true }
+
+[lints]
+workspace = true

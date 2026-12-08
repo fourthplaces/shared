@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 569e93cde9558b5847c526345a084e0271cf5f401057619015df55b8cfbf7f34 # shrinks to steps = [Pay { hold: 111101, cost: Unknown }, Pay { hold: 279226, cost: Unknown }, Pay { hold: 266345, cost: Unknown }, Pay { hold: 131136, cost: AtPrice(131136) }, PayErr { hold: 23370, fail: Stated(23370) }, PayErr { hold: 188823, fail: Unknown }]

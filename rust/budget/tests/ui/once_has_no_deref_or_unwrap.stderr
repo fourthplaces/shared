@@ -1,0 +1,11 @@
+error[E0614]: type `budget::Once<u8>` cannot be dereferenced
+ --> tests/ui/once_has_no_deref_or_unwrap.rs:2:29
+  |
+2 | fn f(o: Once<u8>) { let _ = *o; let _ = o.unwrap(); }
+  |                             ^^ can't be dereferenced
+
+error[E0599]: no method named `unwrap` found for enum `budget::Once<T>` in the current scope
+ --> tests/ui/once_has_no_deref_or_unwrap.rs:2:43
+  |
+2 | fn f(o: Once<u8>) { let _ = *o; let _ = o.unwrap(); }
+  |                                           ^^^^^^ method not found in `budget::Once<u8>`

@@ -1,0 +1,10 @@
+error[E0308]: `match` arms have incompatible types
+ --> tests/ui/floor_is_not_a_usd.rs:5:36
+  |
+3 | /     match s {
+4 | |         Sum::Final { total, .. } => total,
+  | |                                     ----- this is found to be of type `budget::Usd`
+5 | |         Sum::Open { floor, .. } => floor,
+  | |                                    ^^^^^ expected `Usd`, found `Floor`
+6 | |     }
+  | |_____- `match` arms have incompatible types

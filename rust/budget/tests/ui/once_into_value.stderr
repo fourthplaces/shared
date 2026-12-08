@@ -1,0 +1,11 @@
+error[E0599]: no method named `into_value` found for enum `budget::Once<T>` in the current scope
+ --> tests/ui/once_into_value.rs:2:31
+  |
+2 | fn f(o: Once<u8>) { let _ = o.into_value(); }
+  |                               ^^^^^^^^^^
+  |
+help: there is a method `into_raw` with a similar name
+  |
+2 - fn f(o: Once<u8>) { let _ = o.into_value(); }
+2 + fn f(o: Once<u8>) { let _ = o.into_raw(); }
+  |

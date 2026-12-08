@@ -1,0 +1,29 @@
+error[E0599]: no associated function or constant named `Stated` found for struct `CallCost` in the current scope
+ --> tests/ui/call_cost_has_no_variants.rs:2:31
+  |
+2 | fn main() { let _ = CallCost::Stated(budget::Usd::ZERO); }
+  |                               ^^^^^^ associated function or constant not found in `CallCost`
+  |
+note: if you're trying to build a new `CallCost` consider using one of the following associated functions:
+      CallCost::stated
+      CallCost::at_price
+      CallCost::free
+      CallCost::unknown
+ --> src/cost.rs
+  |
+  |     pub fn stated(u: Usd) -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn at_price(p: Price) -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn free() -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn unknown() -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is an associated function `stated` with a similar name (notice the capitalization)
+  |
+2 - fn main() { let _ = CallCost::Stated(budget::Usd::ZERO); }
+2 + fn main() { let _ = CallCost::stated(budget::Usd::ZERO); }
+  |

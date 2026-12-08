@@ -1,0 +1,52 @@
+error[E0277]: expected an `FnOnce()` closure, found `std::future::Ready<Result<R, E>>`
+ --> tests/ui/pay_takes_a_closure_not_a_future.rs:6:42
+  |
+6 | async fn f(s: &Spend) { let _ = s.pay(P, std::future::ready(Ok::<R, E>(R))).await; }
+  |                                   ---    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected an `FnOnce()` closure, found `std::future::Ready<Result<R, E>>`
+  |                                   |
+  |                                   required by a bound introduced by this call
+  |
+  = help: the trait `FnOnce()` is not implemented for `std::future::Ready<Result<R, E>>`
+  = note: wrap the `std::future::Ready<Result<R, E>>` in a closure with no arguments: `|| { /* code */ }`
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         F: FnOnce() -> Fut + Send + 'static,
+  |            ^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0277]: expected an `FnOnce()` closure, found `std::future::Ready<Result<R, E>>`
+ --> tests/ui/pay_takes_a_closure_not_a_future.rs:6:33
+  |
+6 | async fn f(s: &Spend) { let _ = s.pay(P, std::future::ready(Ok::<R, E>(R))).await; }
+  |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected an `FnOnce()` closure, found `std::future::Ready<Result<R, E>>`
+  |
+  = help: the trait `FnOnce()` is not implemented for `std::future::Ready<Result<R, E>>`
+  = note: wrap the `std::future::Ready<Result<R, E>>` in a closure with no arguments: `|| { /* code */ }`
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         F: FnOnce() -> Fut + Send + 'static,
+  |            ^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0277]: expected an `FnOnce()` closure, found `std::future::Ready<Result<R, E>>`
+ --> tests/ui/pay_takes_a_closure_not_a_future.rs:6:77
+  |
+6 | async fn f(s: &Spend) { let _ = s.pay(P, std::future::ready(Ok::<R, E>(R))).await; }
+  |                                                                             ^^^^^ expected an `FnOnce()` closure, found `std::future::Ready<Result<R, E>>`
+  |
+  = help: the trait `FnOnce()` is not implemented for `std::future::Ready<Result<R, E>>`
+  = note: wrap the `std::future::Ready<Result<R, E>>` in a closure with no arguments: `|| { /* code */ }`
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         F: FnOnce() -> Fut + Send + 'static,
+  |            ^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`

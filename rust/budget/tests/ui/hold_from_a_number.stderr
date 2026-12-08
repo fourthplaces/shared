@@ -1,0 +1,14 @@
+error[E0277]: the trait bound `Hold: From<{integer}>` is not satisfied
+ --> tests/ui/hold_from_a_number.rs:1:41
+  |
+1 | fn main() { let _: budget::Hold = 5_000.into(); }
+  |                                         ^^^^ the trait `From<{integer}>` is not implemented for `Hold`
+  |
+help: the trait `From<{integer}>` is not implemented for `Hold`
+      but trait `From<Price>` is implemented for it
+ --> src/usd.rs
+  |
+  | impl From<Price> for Hold {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `Price`, found `{integer}`
+  = note: required for `{integer}` to implement `Into<Hold>`

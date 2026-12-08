@@ -1,0 +1,5 @@
+error[E0599]: no associated function or constant named `from_uuid` found for struct `AllowanceId` in the current scope
+ --> tests/ui/allowance_id_cannot_be_built.rs:2:34
+  |
+2 | fn main() { let _ = AllowanceId::from_uuid(uuid::Uuid::new_v4()); }
+  |                                  ^^^^^^^^^ associated function or constant not found in `AllowanceId`

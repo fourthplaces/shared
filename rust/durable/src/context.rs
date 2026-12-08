@@ -19,7 +19,9 @@ pub struct Ctx<D> {
 /// Authority for a dependency to fence its own database writes, without journal access.
 #[derive(Clone)]
 pub struct Execution {
+    #[cfg_attr(not(any(feature = "pg", feature = "sqlite")), allow(dead_code))]
     pub(crate) store: Store,
+    #[cfg_attr(not(any(feature = "pg", feature = "sqlite")), allow(dead_code))]
     pub(crate) claim: Claim,
 }
 #[derive(Default)]

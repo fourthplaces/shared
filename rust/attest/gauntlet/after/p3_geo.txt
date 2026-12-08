@@ -1,0 +1,17 @@
+first: vendor calls 3, renormalised 5, located 3, cells 3, counties 3, no-location 1
+again: vendor calls 0, renormalised 0, located 0, cells 0, counties 0, no-location 1
+normaliser v2 (same outputs on this corpus): vendor calls 1, renormalised 5, located 1, cells 1, counties 1, no-location 1
+vendor v3.3 (jitter 1 microdegree, 99 Elm now covered): vendor calls 3, renormalised 0, located 3, cells 3, counties 1, no-location 0
+zone table moved: vendor calls 0, renormalised 0, located 0, cells 0, counties 3, no-location 0
+zone label bumped, same contents: vendor calls 0, renormalised 0, located 0, cells 0, counties 3, no-location 0
+dispatcher pins 17 Oak: vendor calls 0, renormalised 0, located 1, cells 1, counties 1, no-location 0
+vendor v3.4 with pin standing: vendor calls 3, renormalised 0, located 3, cells 2, counties 0, no-location 0
+vendor v3.5 outage: vendor calls 0, renormalised 0, located 0, cells 0, counties 0, no-location 0
+previous answer while refreshing: Given(Geo { lat_e6: 40170000, lon_e6: -75051000, quality: Rooftop })
+123 MAIN ST SPRINGFIELD IL: no attestation was produced: vendor 503: left open
+99 Elm St Springfield IL: no attestation was produced: vendor 503: left open
+17 Oak Ave Springfield IL: no attestation was produced: vendor 503: left open
+123 main street springfield il: no attestation was produced: vendor 503: left open
+123 Main St., Springfield, IL: no attestation was produced: vendor 503: left open
+123 Main located from 17 Oak's vendor answer: REFUSED (permanent=true): no attestation was produced, and asking again will not change that: the answer held in `vendor` is about in1:70899fd93926614cc2a9ff51576b90184cb691b4d89b4bb9a27b3fa136371956, but this question says it is about in1:78f7ea46308b609a12984b748287ca093c4c35399855e4de9881932bb99ce191
+123 Main's county from 17 Oak's cell: REFUSED, no id: the answer held in `cell` is about in1:c4e75c6446c5bc482edcd40ef0d0c29d4384f719bfd52011ada28a021be5328e, but this question says it is about in1:834dd8252e7ff7ab0f903881c4f839786ee1d0c4bfae46a1a4910b82dc0cf31a

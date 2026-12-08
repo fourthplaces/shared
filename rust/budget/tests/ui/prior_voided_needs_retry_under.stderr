@@ -1,0 +1,5 @@
+error[E0063]: missing field `retry_under` in initializer of `budget::Prior`
+ --> tests/ui/prior_voided_needs_retry_under.rs:2:21
+  |
+2 | fn main() { let _ = Prior::Voided {}; }
+  |                     ^^^^^^^^^^^^^ missing `retry_under`

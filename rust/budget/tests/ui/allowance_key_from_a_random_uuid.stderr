@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/allowance_key_from_a_random_uuid.rs:2:40
+  |
+2 | fn main() { let _ = AllowanceKey::from(uuid::Uuid::new_v4()); }
+  |                     ------------------ ^^^^^^^^^^^^^^^^^^^^ expected `AllowanceKey`, found `Uuid`
+  |                     |
+  |                     arguments to this function are incorrect
+  |
+note: associated function defined here
+ --> $RUST/core/src/convert/mod.rs
+  |
+  |     fn from(value: T) -> Self;
+  |        ^^^^

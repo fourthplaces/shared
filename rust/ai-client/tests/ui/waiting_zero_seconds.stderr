@@ -1,0 +1,16 @@
+error[E0080]: evaluation panicked: a zero give-up would abandon every call
+ --> tests/ui/waiting_zero_seconds.rs:5:96
+  |
+5 | static ASK: Prompt<(), ()> = Prompt::new("x", "Say one word.", &[HAIKU_5_5], 10).give_up_after(GiveUp::measured(0, "a record"));
+  |                                                                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `ASK` failed inside this call
+  |
+note: inside `GiveUp::measured`
+ --> $RUST/core/src/panic.rs
+  |
+  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: src/models.rs
+  |
+  |         assert!(secs > 0, "a zero give-up would abandon every call");
+  |         ------------------------------------------------------------ in this macro invocation

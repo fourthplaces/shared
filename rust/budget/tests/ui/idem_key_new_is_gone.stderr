@@ -1,0 +1,16 @@
+error[E0599]: no associated function or constant named `new` found for struct `IdemKey` in the current scope
+ --> tests/ui/idem_key_new_is_gone.rs:2:30
+  |
+2 | fn main() { let _ = IdemKey::new(&uuid::Uuid::new_v4().to_string()); }
+  |                              ^^^ associated function or constant not found in `IdemKey`
+  |
+note: if you're trying to build a new `IdemKey`, consider using `IdemKey::of` which returns `IdemKey`
+ --> src/ids.rs
+  |
+  |     pub fn of(n: &impl Noun) -> IdemKey {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is a method `ne` with a similar name
+  |
+2 - fn main() { let _ = IdemKey::new(&uuid::Uuid::new_v4().to_string()); }
+2 + fn main() { let _ = IdemKey::ne(&uuid::Uuid::new_v4().to_string()); }
+  |

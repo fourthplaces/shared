@@ -1,0 +1,29 @@
+-- first run
+p1 (Some(12450), ["ocr", "resolve", "total"])
+p2 (Some(8800), ["ocr", "resolve", "total"])
+-- again (nothing should run)
+p1 (Some(12450), [])
+-- clerk corrects p1 (O -> 0)
+   resolve stale: what the answer rests on moved: it rested on [nothing] that it no longer does, and now rests on [answer clerk: human clerk:alice (p1_ocr) on in1:eeabc43a said an1:f6d01d6b]
+   total stale: what the answer rests on moved: it rested on [answer text: function prefer-clerk (p1_ocr) on in1:30292fc3 said an1:76147b93] that it no longer does, and now rests on [answer text: function prefer-clerk (p1_ocr) on in1:30292fc3 said an1:f6d01d6b]
+p1 (Some(120450), ["resolve", "total"])
+-- bump OCR epoch; vendor says same words (stub same) -> early cutoff?
+p2 (Some(8800), ["ocr"]) (ocr calls total 3)
+-- p1 again with clerk row, ocr epoch 2: clerk row stays, ocr re-asked
+p1 (Some(120450), ["ocr"])
+-- OCR v3 now says different words for p2; downstream must move
+   resolve stale: what the answer rests on moved: it rested on [answer ocr: model ocr (p1_ocr) on in1:f123455b said an1:f60de096] that it no longer does, and now rests on [answer ocr: model ocr (p1_ocr) on in1:f123455b said an1:6e8c35f2]
+   total stale: what the answer rests on moved: it rested on [answer text: function prefer-clerk (p1_ocr) on in1:9030ffe8 said an1:f60de096] that it no longer does, and now rests on [answer text: function prefer-clerk (p1_ocr) on in1:9030ffe8 said an1:6e8c35f2]
+p2 (Some(9800), ["ocr", "resolve", "total"])
+-- clerk agrees with the model on p2 (same words): human role differs -> resolve re-asks, total should cut off
+   resolve stale: what the answer rests on moved: it rested on [nothing] that it no longer does, and now rests on [answer clerk: human clerk:alice (p1_ocr) on in1:f123455b said an1:6e8c35f2]
+p2 (Some(9800), ["resolve"])
+-- clerk guideline bump: all labels not current
+clerk row now: Miss (different key)
+-- locale change is a different question
+us id in1:79c0115d0c22756ae285e1a070bc6ecf8cdc3a7c5082f7c588148f7c115baa4d eu id in1:ed0cf800fd979ecfb5c926b7d495fe3c814577a9c4305d5b5ca0cffbf57ec0a6
+-- mixup: p1's resolved question built from p2's OCR answer (whole Attestation held; nothing used to check it)
+REFUSED (permanent=true): no attestation was produced, and asking again will not change that: the answer held in `ocr` is about in1:f123455bee19e23f3a42aec56ce30e6f6dcb87640d907e29988a482797b03fea, but this question says it is about in1:eeabc43aceeca760763f068ba8361b8b8b4df0497a9f33dbcc9beae75e53279e
+-- store: 10 rows
+{"format":"attest/1","input":"in1:eeabc43aceeca760763f068ba8361b8b8b4df0497a9f33dbcc9beae75e53279e","attestor":"at1:96b0112561d6a84da658ab2416d1cb06f3f765dac213f2cad0069e19a6258a17","basis":{"upstream":[],"state":[]},"answer_digest":"an1:76147b930bb5ab9e4f8080c7d019169d11eb185c0bf37ef74c68df02a45d7248","answer":{"given":"TOTAL $1,2O4.50"}}
+tampered row: unreadable: stored answer does not match its digest: the row was edited, the answer type's shape changed without a new attestor version, or the answer type does not serialize in a fixed order (a HashSet: use a Vec or a BTreeSet) at line 1 column 341

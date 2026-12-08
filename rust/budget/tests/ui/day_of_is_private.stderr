@@ -1,0 +1,10 @@
+error[E0624]: associated function `of` is private
+ --> tests/ui/day_of_is_private.rs:2:26
+  |
+2 | fn main() { let _ = Day::of(chrono::Utc::now()); }
+  |                          ^^ private associated function
+  |
+ ::: src/ids.rs
+  |
+  |     pub(crate) fn of(t: DateTime<Utc>) -> Day {
+  |     ----------------------------------------- private associated function defined here

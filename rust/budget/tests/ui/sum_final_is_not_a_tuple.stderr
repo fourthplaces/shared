@@ -1,0 +1,11 @@
+error[E0164]: expected tuple struct or tuple variant, found struct variant `Sum::Final`
+ --> tests/ui/sum_final_is_not_a_tuple.rs:2:23
+  |
+2 | fn f(s: Sum) { if let Sum::Final(x) = s { let _ = x; } }
+  |                       ^^^^^^^^^^^^^ not a tuple struct or tuple variant
+  |
+help: the struct variant's fields are being ignored
+  |
+2 - fn f(s: Sum) { if let Sum::Final(x) = s { let _ = x; } }
+2 + fn f(s: Sum) { if let Sum::Final { total: _, listed: _ } = s { let _ = x; } }
+  |

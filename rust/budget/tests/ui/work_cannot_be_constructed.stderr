@@ -1,0 +1,12 @@
+error: cannot construct `Work` with struct literal syntax due to private fields
+ --> tests/ui/work_cannot_be_constructed.rs:6:5
+  |
+6 |     Work { authority }
+  |     ^^^^   --------- private field
+  |
+  = note: ...and other private fields `engine`, `hub`, `meter`, `own` and `counts` that were not provided
+help: you might have meant to use the `on` associated function
+  |
+6 -     Work { authority }
+6 +     Work::on(_, _, _, _, _)
+  |

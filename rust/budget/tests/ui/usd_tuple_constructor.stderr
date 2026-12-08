@@ -1,0 +1,22 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/usd_tuple_constructor.rs:1:21
+  |
+1 | fn main() { let _ = budget::Usd(5_000); }
+  |                     ^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/usd.rs
+  |
+  | pub struct Usd(i64);
+  |                ^^^ private field
+help: you might have meant to use an associated function to build this type
+  |
+1 - fn main() { let _ = budget::Usd(5_000); }
+1 + fn main() { let _ = budget::Usd::dollars(_); }
+  |
+1 - fn main() { let _ = budget::Usd(5_000); }
+1 + fn main() { let _ = budget::Usd::cents(_); }
+  |
+1 - fn main() { let _ = budget::Usd(5_000); }
+1 + fn main() { let _ = budget::Usd::from_knob(_); }
+  |

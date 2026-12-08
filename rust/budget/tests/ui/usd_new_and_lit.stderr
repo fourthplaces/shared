@@ -1,0 +1,59 @@
+error[E0599]: no associated function or constant named `new` found for struct `Usd` in the current scope
+ --> tests/ui/usd_new_and_lit.rs:1:34
+  |
+1 | fn main() { let _ = budget::Usd::new(5_000); let _ = budget::Usd::lit("1"); }
+  |                                  ^^^ associated function or constant not found in `Usd`
+  |
+note: if you're trying to build a new `Usd` consider using one of the following associated functions:
+      Usd::dollars
+      Usd::cents
+      Usd::parse
+      Usd::from_micro_usd
+ --> src/usd.rs
+  |
+  |     pub const fn dollars(d: u32) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub const fn cents(c: u32) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn parse(s: &str) -> Result<Self, UsdError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_micro_usd(n: u64) -> Result<Self, UsdError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is a method `ne` with a similar name
+  |
+1 - fn main() { let _ = budget::Usd::new(5_000); let _ = budget::Usd::lit("1"); }
+1 + fn main() { let _ = budget::Usd::ne(5_000); let _ = budget::Usd::lit("1"); }
+  |
+
+error[E0599]: no associated function or constant named `lit` found for struct `Usd` in the current scope
+ --> tests/ui/usd_new_and_lit.rs:1:67
+  |
+1 | fn main() { let _ = budget::Usd::new(5_000); let _ = budget::Usd::lit("1"); }
+  |                                                                   ^^^ associated function or constant not found in `Usd`
+  |
+note: if you're trying to build a new `Usd` consider using one of the following associated functions:
+      Usd::dollars
+      Usd::cents
+      Usd::parse
+      Usd::from_micro_usd
+ --> src/usd.rs
+  |
+  |     pub const fn dollars(d: u32) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub const fn cents(c: u32) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn parse(s: &str) -> Result<Self, UsdError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_micro_usd(n: u64) -> Result<Self, UsdError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is a method `lt` with a similar name
+  |
+1 - fn main() { let _ = budget::Usd::new(5_000); let _ = budget::Usd::lit("1"); }
+1 + fn main() { let _ = budget::Usd::new(5_000); let _ = budget::Usd::lt("1"); }
+  |

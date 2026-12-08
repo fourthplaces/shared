@@ -1,0 +1,12 @@
+// EXPECT: SILENT wrong-answer
+// MISUSE: take `other_question` for a case that is really the same question. ACCEPTED: the author wrote `other_question` (a
+//   claim, greppable) instead of `same_question`; the check cannot run.
+use misuse::*;
+#[derive(Input)] #[input(kind = "m.review.v1")] struct Review { page: Word, #[input(upstream, about = self.page)] summary: Attestation<Word, u64> }
+fn main() {
+    let s_p1 = draw().record(&Word::new("p1"), Answer::Given(1)).unwrap();
+    let r: Attestor<Review, bool> = Attestor::service(origin!(), "review", "1").unwrap();
+    let wrong = Review { page: Word::new("p2"), summary: s_p1.clone() };
+    let made = r.record(&wrong, Answer::Given(true)).unwrap();
+    silent("wrong-answer", &format!("review of p2 rests on the summary of p1, recorded and current={}", store(&made).into_current(&r, &wrong).is_ok()));
+}

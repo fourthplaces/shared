@@ -1,0 +1,29 @@
+quality: Some(true)
+final = Some(Dog)
+rows: 3
+same id after tag reorder: true
+old prelabel under new model: stored answer was given by at1:0a84142cb836e840e5e0f678273da8a5790b6266885d9f84241ed7bc26e621ad, which is not today's attestor (its prompt, model, version or guidelines moved)
+human review after model bump, same words: current
+human review after model changed mind: what the answer rests on moved: it rested on [answer prelabel: model prelabel (labelling) on in1:85775c01 said an1:60c08481] that it no longer does, and now rests on [answer prelabel: model prelabel (labelling) on in1:85775c01 said an1:86d596fa]
+final after model changed mind: what the answer rests on moved: it rested on [answer model: model prelabel (labelling) on in1:85775c01 said an1:60c08481] that it no longer does, and now rests on [answer model: model prelabel (labelling) on in1:85775c01 said an1:86d596fa]
+final after model bump same words: current
+final input ids equal across model bump? true
+final after taxonomy edit: what the answer rests on moved: it rested on [state taxonomy: taxonomy@2026-10 (value 73e7a8b2)] that it no longer does, and now rests on [state taxonomy: taxonomy@2026-10 (value 7b42689b)]
+review under guide-v2: AttestorChanged
+final under adjudicate v2: AttestorChanged
+review of this item resting on another item's prelabel: REFUSED, no id: the answer held in `prelabel` is about in1:dbde684d227636d2ffa8cc43954bda756920976b937b2b21fc4c05dfd2493749, but this question says it is about in1:85775c012c8e7ced3dd8409fb1e97de813c2f24e57a3b13a0f8b2ebd15be2c74
+final of this item resting on another item's review: REFUSED, no id: the answer held in `human` is about in1:cae99b8ac008ebe4fc7375406614f462284c307046049642c4c45cac9b66081a, but this question says it is about in1:9e31c864a79745a8ad95dbe28b5f93623d04bed78216ffeb4d2569ce4d05bb3d
+---- extras
+independent human row after model redraw: current
+ana's row through bo's reader: stored answer was given by at1:c74e9a0f92be0fba23e4237c92ea801c42524e530418f20fd17616cc6b24294b, which is not today's attestor (its prompt, model, version or guidelines moved)
+ana's row through the model's reader: stored answer was given by at1:c74e9a0f92be0fba23e4237c92ea801c42524e530418f20fd17616cc6b24294b, which is not today's attestor (its prompt, model, version or guidelines moved)
+vote, nothing moved: current
+vote after bo changed mind: what the answer rests on moved: it rested on [answer bo: human annotator:bo (labelling) on in1:85775c01 said an1:147c5a03] that it no longer does, and now rests on [answer bo: human annotator:bo (labelling) on in1:85775c01 said an1:60c08481]
+vote with the two annotators' attestations swapped into the fields: what the answer rests on moved: it rested on [answer ana: human annotator:ana (labelling) on in1:85775c01 said an1:147c5a03; answer bo: human annotator:bo (labelling) on in1:85775c01 said an1:147c5a03] that it no longer does, and now rests on [answer ana: human annotator:bo (labelling) on in1:85775c01 said an1:147c5a03; answer bo: human annotator:ana (labelling) on in1:85775c01 said an1:147c5a03]
+vote with ana in both slots (bo never said it): what the answer rests on moved: it rested on [answer bo: human annotator:bo (labelling) on in1:85775c01 said an1:147c5a03] that it no longer does, and now rests on [answer bo: human annotator:ana (labelling) on in1:85775c01 said an1:147c5a03]
+review after model redraw, same label, confidence .91 -> .92: what the answer rests on moved: it rested on [answer pre: model prelabel-conf (labelling) on in1:85775c01 said an1:5f78e930] that it no longer does, and now rests on [answer pre: model prelabel-conf (labelling) on in1:85775c01 said an1:9c87d80d]
+NotGiven digests equal across different detail: true
+NotGiven vs Given digests differ: true
+NFC vs NFD same id: false
+ana's row, caption typo fixed: stored answer is about in1:85775c012c8e7ced3dd8409fb1e97de813c2f24e57a3b13a0f8b2ebd15be2c74, not the question asked (a wrong lookup key, the thing was edited, or the question asked holds an answer about the wrong thing: `InputId::of` says)
+file round trip: true

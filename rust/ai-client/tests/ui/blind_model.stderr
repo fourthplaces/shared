@@ -1,0 +1,16 @@
+error[E0080]: evaluation panicked: a model that cannot see a file cannot read a page
+ --> tests/ui/blind_model.rs:5:36
+  |
+5 | static READ: Prompt<Picture, ()> = Prompt::new("x", "Copy the words.", &[LUNA, MERCURY_2_5], 100);
+  |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `READ` failed inside this call
+  |
+note: inside `Prompt::<Picture, ()>::new`
+ --> $RUST/core/src/panic.rs
+  |
+  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: src/prompt.rs
+  |
+  | ...   assert!(!I::NEEDS_SIGHT || matches!(model.sight(), crate::models::Sight::Pictures), "a model that cannot see a file cannot read a page");
+  |       ---------------------------------------------------------------------------------------------------------------------------------------- in this macro invocation

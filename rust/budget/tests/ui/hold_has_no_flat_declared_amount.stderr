@@ -1,0 +1,35 @@
+error[E0599]: no associated function or constant named `flat` found for struct `budget::Hold` in the current scope
+ --> tests/ui/hold_has_no_flat_declared_amount.rs:2:27
+  |
+2 | fn main() { let _ = Hold::flat(Usd::dollars(1)); let _ = Hold::declared(1); let _ = Hold::try_flat(Usd::ZERO); }
+  |                           ^^^^ associated function or constant not found in `budget::Hold`
+  |
+note: if you're trying to build a new `budget::Hold`, consider using `budget::Hold::split` which returns `Result<budget::Hold, HoldError>`
+ --> src/usd.rs
+  |
+  |     pub fn split(s: Split) -> Result<Hold, HoldError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `declared` found for struct `budget::Hold` in the current scope
+ --> tests/ui/hold_has_no_flat_declared_amount.rs:2:64
+  |
+2 | fn main() { let _ = Hold::flat(Usd::dollars(1)); let _ = Hold::declared(1); let _ = Hold::try_flat(Usd::ZERO); }
+  |                                                                ^^^^^^^^ associated function or constant not found in `budget::Hold`
+  |
+note: if you're trying to build a new `budget::Hold`, consider using `budget::Hold::split` which returns `Result<budget::Hold, HoldError>`
+ --> src/usd.rs
+  |
+  |     pub fn split(s: Split) -> Result<Hold, HoldError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `try_flat` found for struct `budget::Hold` in the current scope
+ --> tests/ui/hold_has_no_flat_declared_amount.rs:2:91
+  |
+2 | fn main() { let _ = Hold::flat(Usd::dollars(1)); let _ = Hold::declared(1); let _ = Hold::try_flat(Usd::ZERO); }
+  |                                                                                           ^^^^^^^^ associated function or constant not found in `budget::Hold`
+  |
+note: if you're trying to build a new `budget::Hold`, consider using `budget::Hold::split` which returns `Result<budget::Hold, HoldError>`
+ --> src/usd.rs
+  |
+  |     pub fn split(s: Split) -> Result<Hold, HoldError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

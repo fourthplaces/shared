@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/fake_cap_takes_a_usd.rs:2:37
+  |
+2 |     let _ = budget::Spend::fake_cap(5);
+  |             ----------------------- ^ expected `Usd`, found integer
+  |             |
+  |             arguments to this function are incorrect
+  |
+note: associated function defined here
+ --> src/fakes/mod.rs
+  |
+  |     pub fn fake_cap(cap: Usd) -> Spend {
+  |            ^^^^^^^^

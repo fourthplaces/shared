@@ -1,0 +1,23 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/miss_factor_is_not_a_bare_number.rs:1:21
+  |
+1 | fn main() { let _ = budget::MissFactor(5); let _: budget::MissFactor = 5.into(); }
+  |                     ^^^^^^^^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/usd.rs
+  |
+  | pub struct MissFactor(u32);
+  |                       ^^^ private field
+help: you might have meant to use the `from_per_mille` associated function
+  |
+1 | fn main() { let _ = budget::MissFactor::from_per_mille(5); let _: budget::MissFactor = 5.into(); }
+  |                                       ++++++++++++++++
+
+error[E0277]: the trait bound `MissFactor: From<{integer}>` is not satisfied
+ --> tests/ui/miss_factor_is_not_a_bare_number.rs:1:74
+  |
+1 | fn main() { let _ = budget::MissFactor(5); let _: budget::MissFactor = 5.into(); }
+  |                                                                          ^^^^ the trait `From<{integer}>` is not implemented for `MissFactor`
+  |
+  = note: required for `{integer}` to implement `Into<MissFactor>`

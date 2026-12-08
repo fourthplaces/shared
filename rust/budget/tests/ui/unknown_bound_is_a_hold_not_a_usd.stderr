@@ -1,0 +1,5 @@
+error[E0308]: mismatched types
+ --> tests/ui/unknown_bound_is_a_hold_not_a_usd.rs:6:38
+  |
+6 |     let _ = Charge::Unknown { bound: Usd::dollars(1) };
+  |                                      ^^^^^^^^^^^^^^^ expected `Hold`, found `Usd`

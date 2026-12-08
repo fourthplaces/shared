@@ -18,13 +18,19 @@ pub struct Store {
 #[derive(Clone)]
 pub(crate) enum StoreInner {
     Memory(Arc<crate::memory::Memory>),
+    #[cfg(feature = "pg")]
     Postgres(Arc<crate::pg::Postgres>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(Arc<crate::sqlite::Sqlite>),
 }
 impl Store {
     pub(crate) fn backend(&self) -> &dyn Backend {
         match &self.inner {
             StoreInner::Memory(value) => value.as_ref(),
+            #[cfg(feature = "pg")]
             StoreInner::Postgres(value) => value.as_ref(),
+            #[cfg(feature = "sqlite")]
+            StoreInner::Sqlite(value) => value.as_ref(),
         }
     }
 }

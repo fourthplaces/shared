@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/with_work_takes_a_work_key_not_an_epoch.rs:4:25
+  |
+4 |     let _ = a.with_work(7i64, async |_spend| ()).await;
+  |               --------- ^^^^ expected `&WorkKey`, found `i64`
+  |               |
+  |               arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/cap/run.rs
+  |
+  |     pub async fn with_work<R, Fut>(
+  |                  ^^^^^^^^^

@@ -1,0 +1,11 @@
+error[E0599]: no method named `with_work` found for reference `&budget::Spend` in the current scope
+ --> tests/ui/spend_has_no_with_work.rs:5:19
+  |
+5 |     let _ = spend.with_work(Usd::dollars(1), async |_sub| ()).await;
+  |                   ^^^^^^^^^
+  |
+help: there is a method `with_room` with a similar name
+  |
+5 -     let _ = spend.with_work(Usd::dollars(1), async |_sub| ()).await;
+5 +     let _ = spend.with_room(Usd::dollars(1), async |_sub| ()).await;
+  |

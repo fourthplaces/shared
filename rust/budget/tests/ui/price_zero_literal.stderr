@@ -1,0 +1,22 @@
+error[E0080]: evaluation panicked: Price::lit: a price cannot be zero
+ --> tests/ui/price_zero_literal.rs:2:18
+  |
+2 | const P: Price = Price::lit("0");
+  |                  ^^^^^^^^^^^^^^^ evaluation of `P` failed inside this call
+  |
+note: inside `Price::lit`
+ --> $RUST/core/src/panic.rs
+  |
+  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: src/usd.rs
+  |
+  |             Ok(0) => panic!("Price::lit: a price cannot be zero"),
+  |                      -------------------------------------------- in this macro invocation
+
+note: erroneous constant encountered
+ --> tests/ui/price_zero_literal.rs:3:21
+  |
+3 | fn main() { let _ = P; }
+  |                     ^

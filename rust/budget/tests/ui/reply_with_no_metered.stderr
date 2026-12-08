@@ -1,0 +1,74 @@
+error[E0277]: the trait bound `Reply: Metered` is not satisfied
+ --> tests/ui/reply_with_no_metered.rs:5:35
+  |
+5 | async fn f(s: &Spend) { let _ = s.pay(P, || async { Ok::<Reply, E>(Reply) }).await; }
+  |                                   ^^^ unsatisfied trait bound
+  |
+help: the trait `Metered` is not implemented for `Reply`
+ --> tests/ui/reply_with_no_metered.rs:2:1
+  |
+2 | struct Reply; struct E;
+  | ^^^^^^^^^^^^
+help: the trait `Metered` is implemented for `MeteredReply<T>`
+ --> src/cost.rs
+  |
+  | impl<T> Metered for MeteredReply<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         T: Metered<Kind = Repeatable> + Send + 'static,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0277]: the trait bound `Reply: Metered` is not satisfied
+ --> tests/ui/reply_with_no_metered.rs:5:33
+  |
+5 | async fn f(s: &Spend) { let _ = s.pay(P, || async { Ok::<Reply, E>(Reply) }).await; }
+  |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `Metered` is not implemented for `Reply`
+ --> tests/ui/reply_with_no_metered.rs:2:1
+  |
+2 | struct Reply; struct E;
+  | ^^^^^^^^^^^^
+help: the trait `Metered` is implemented for `MeteredReply<T>`
+ --> src/cost.rs
+  |
+  | impl<T> Metered for MeteredReply<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         T: Metered<Kind = Repeatable> + Send + 'static,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0277]: the trait bound `Reply: Metered` is not satisfied
+ --> tests/ui/reply_with_no_metered.rs:5:78
+  |
+5 | async fn f(s: &Spend) { let _ = s.pay(P, || async { Ok::<Reply, E>(Reply) }).await; }
+  |                                                                              ^^^^^ unsatisfied trait bound
+  |
+help: the trait `Metered` is not implemented for `Reply`
+ --> tests/ui/reply_with_no_metered.rs:2:1
+  |
+2 | struct Reply; struct E;
+  | ^^^^^^^^^^^^
+help: the trait `Metered` is implemented for `MeteredReply<T>`
+ --> src/cost.rs
+  |
+  | impl<T> Metered for MeteredReply<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+...
+  |         T: Metered<Kind = Repeatable> + Send + 'static,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Spend::pay`

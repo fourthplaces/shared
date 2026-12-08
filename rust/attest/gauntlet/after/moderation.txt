@@ -1,0 +1,75 @@
+decision = Some(Allow)
+final = Some(Allow)
+
+[baseline: everything current?]
+  label                                                   CURRENT
+  domains                                                 CURRENT
+  decision                                                CURRENT
+  appeal                                                  CURRENT
+  final                                                   CURRENT
+
+[change that should NOT matter: tag order/repeats]
+  label with reordered+repeated tags                      CURRENT
+
+[prompt bumped (P2) but model says same word]: label under m2
+  label under m2 (new attestor)                           MISS (ask)
+  decision rebuilt on label2 (same words, new prompt)     CURRENT
+
+[model re-draw says Spam]
+  decision rebuilt on label3 (Spam)                       STALE: BasisChanged lost=[answer label: model mod-classifier (moderation) on in1:c501d060 said an1:ee8749c6] gained=[answer label: model mod-classifier (moderation) on in1:c501d060 said an1:f76db15b]
+  new decision = Some(Remove { reason: "model label" })
+  appeal against OLD decision, with new decision as target MISS (ask)
+  final built on decision3 + old appeal                   REFUSED, no id: the answer held in `appeal` is about in1:0540cd199b29e5dad1625e996af7e1af75b0b9c83143b050a4000a3e937ad440, but this question says it is about in1:32612d3e8842bd5475f8bbc6601e63371b9d89a83dd4287aa1ac4bd4cf8d4da2
+
+[blocklist grows with unrelated domain, label bumped 2026-10]
+  domains scan                                            STALE: BasisChanged lost=[state blocklist: blocklist@2026-09 (value 36ae24e4)] gained=[state blocklist: blocklist@2026-10 (value da2b983c)]
+  same answer digest? true
+  decision (domains re-asked, same hits)                  CURRENT
+
+[blocklist now matches pills.example]
+  decision (domains hit)                                  STALE: BasisChanged lost=[answer domains: function domain-scan (moderation) on in1:0773b58d said an1:7a4cfc6e] gained=[answer domains: function domain-scan (moderation) on in1:0773b58d said an1:0ce88ea9]
+
+[policy text edited without moving label]
+  decision (policy text edited, label same)               STALE: BasisChanged lost=[state policy: policy@v3 (value d2fa896b)] gained=[state policy: policy@v3 (value 1c56419b)]
+
+[moderator guidelines bumped]
+  appeal under moderator2                                 MISS (ask)
+  (does the final, which rests on the appeal, notice? it's built from the old appeal attestation)
+  final                                                   CURRENT
+  final rebuilt on appeal by moderator2 (same words)      CURRENT
+  final rebuilt on appeal Overturned                      STALE: BasisChanged lost=[answer appeal: human mod:lee (moderation) on in1:0540cd19 said an1:3aac6317] gained=[answer appeal: human mod:lee (moderation) on in1:0540cd19 said an1:e5a6f081]
+  final with NO appeal (appeal withdrawn)                 STALE: BasisChanged lost=[answer appeal: human mod:lee (moderation) on in1:0540cd19 said an1:3aac6317] gained=[nothing]
+
+[model temperature changed]
+  label under temp 0.7                                    MISS (ask)
+
+[declined answers, outages, edits]
+  NotGiven digests equal across different detail text? true
+  NotGiven digest == Given(Safe) digest? false
+  decision on NotGiven label = None / NotGiven { detail: "no label" }
+  NoReply permanent? false
+  edited post same InputId? false
+  NFC vs NFD same InputId? false (documented: normalise yourself)
+  tags [] vs [""] same InputId? false
+
+[two moderators, appeals held as a set]
+  panel in other order                                    CURRENT
+  panel with one fewer appeal (same InputId?)             STALE: BasisChanged lost=[answer appeals: human mod:lee (moderation) on in1:0540cd19 said an1:3aac6317] gained=[nothing]
+  panel_a/panel_c same InputId? true
+
+[function body changed, version NOT bumped (documented hole)]
+  decision under a different body, same name+version      CURRENT
+
+[json round trip + registry row]
+{
+  "kind": "model",
+  "origin": "moderation",
+  "name": "mod-classifier",
+  "model": "stub-model-2026-09-01",
+  "prompt": "Classify the post for moderation.",
+  "schema": "{\"enum\":[\"Safe\",\"Spam\",\"Hate\",\"NeedsHuman\"]}",
+  "param:epoch": "1",
+  "param:temperature": "0"
+}
+{"format":"attest/1","input":"in1:0540cd199b29e5dad1625e996af7e1af75b0b9c83143b050a4000a3e937ad440","attestor":"at1:97e3c1f104a60de66b784ffb8ed1591b0af87691cb1cdb580b0056dad45dcb20","basis":{"upstream":[{"path":"decision","input":"in1:e6e119ffe22bac90cb37a94f74ade478537b1a2d30848cbd6f134425052fc2d6","role":{"kind":"function","origin":"moderation","name":"decide"},"answer":"an1:aa7d0154c1100b2ba60fd48ed7ad80d92abec050cf2b7a6cafb9ab3b83bab028"}],"state":[]},"answer_digest":"an1:3aac63174ba20090600610970601c8100a1fd296f5b73a39d51dc4a57639cb99","answer":{"given":"Upheld"}}
+tampered row refused at read: stored answer does not match its digest: the row was edited, the answer type's shape changed without a new attestor version, or the answer type does not serialize in a fixed order (a HashSet: use a Vec or a BTreeSet) at line 1 column 330

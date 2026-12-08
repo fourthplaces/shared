@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/ambient_route_takes_an_ambient_payer.rs:4:23
+  |
+4 |     let _ = l.ambient(p, CancelCheck::never());
+  |               ------- ^ expected `AmbientPayer`, found `Payer`
+  |               |
+  |               arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/pg/mod.rs
+  |
+  |     pub fn ambient(&self, p: crate::ids::AmbientPayer, c: CancelCheck) -> Spend {
+  |            ^^^^^^^

@@ -1,20 +1,28 @@
 use crate::{
     context::Progress,
     handler::{Registered, Registration},
-    store::{StoreInner, HEARTBEAT_SECONDS, POLL_MILLIS},
+    store::{HEARTBEAT_SECONDS, POLL_MILLIS},
     Ctx, Error, Event, Failure, HistoryPage, Key, Outcome, Receipt, Status, Store,
 };
+#[cfg(feature = "pg")]
+use crate::store::StoreInner;
+#[cfg(feature = "pg")]
 use async_trait::async_trait;
 use futures_util::FutureExt;
+#[cfg(feature = "pg")]
 use serde_json::Value;
+#[cfg(feature = "pg")]
+use std::any::TypeId;
 use std::{
-    any::TypeId,
     panic::AssertUnwindSafe,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
-use tokio::sync::{watch, RwLock};
+#[cfg(feature = "pg")]
+use tokio::sync::RwLock;
+use tokio::sync::watch;
 
+#[cfg(feature = "pg")]
 #[async_trait]
 pub trait PgRootSource: Send + Sync + 'static {
     type Event: Event;
@@ -31,6 +39,7 @@ pub trait PgRootSource: Send + Sync + 'static {
     ) -> Result<Option<(Key, Self::Event)>, Error>;
 }
 
+#[cfg(feature = "pg")]
 #[async_trait]
 pub(crate) trait ErasedSource: Send + Sync + 'static {
     async fn take(
@@ -40,6 +49,7 @@ pub(crate) trait ErasedSource: Send + Sync + 'static {
     ) -> Result<Option<(Key, &'static str, Value)>, Error>;
 }
 
+#[cfg(feature = "pg")]
 #[async_trait]
 impl<T: PgRootSource> ErasedSource for T {
     async fn take(
@@ -57,6 +67,7 @@ impl<T: PgRootSource> ErasedSource for T {
     }
 }
 
+#[cfg(feature = "pg")]
 pub(crate) type SourceGate = RwLock<Option<Box<dyn ErasedSource>>>;
 
 pub struct Builder<D> {
@@ -116,8 +127,9 @@ impl<D: Send + Sync + 'static> Builder<D> {
     /// Starts the engine with a PostgreSQL source gate. Requires exactly one ordinary handler for
     /// the source event. The source's changes, the creation of the root and the lease of its first
     /// delivery commit together; the handler runs after that commit.
+    #[cfg(feature = "pg")]
     pub async fn start_from_pg<S: PgRootSource>(self, source: S) -> Result<Engine<D>, Error> {
-        if matches!(self.store.inner, StoreInner::Memory(_)) {
+        if !matches!(self.store.inner, StoreInner::Postgres(_)) {
             return Err(Error::PostgreSqlRequired);
         }
         let event_name = S::Event::NAME;
@@ -138,9 +150,19 @@ impl<D: Send + Sync + 'static> Builder<D> {
         self.start_core(Some(gate)).await
     }
     pub async fn start(self) -> Result<Engine<D>, Error> {
-        self.start_core(None).await
+        #[cfg(feature = "pg")]
+        {
+            self.start_core(None).await
+        }
+        #[cfg(not(feature = "pg"))]
+        {
+            self.start_core().await
+        }
     }
-    async fn start_core(self, source_gate: Option<SourceGate>) -> Result<Engine<D>, Error> {
+    async fn start_core(
+        self,
+        #[cfg(feature = "pg")] source_gate: Option<SourceGate>,
+    ) -> Result<Engine<D>, Error> {
         if let Some(error) = self.invalid {
             return Err(error);
         }
@@ -171,6 +193,7 @@ impl<D: Send + Sync + 'static> Builder<D> {
             deps: self.deps,
             build,
             handlers: self.handlers,
+            #[cfg(feature = "pg")]
             source_gate,
             draining,
             alive,
@@ -190,6 +213,7 @@ pub(crate) struct Runtime<D> {
     pub build: String,
     deps: Arc<D>,
     handlers: Vec<Registered<D>>,
+    #[cfg(feature = "pg")]
     source_gate: Option<SourceGate>,
     draining: watch::Sender<bool>,
     alive: watch::Sender<usize>,
@@ -253,6 +277,7 @@ impl<D> Engine<D> {
     /// Waits until every in-flight source transaction has committed or rolled back before returning,
     /// because the gate's read lock is held through each fresh-root transaction's commit or rollback,
     /// and acquiring the write lock here waits for all of those to drain.
+    #[cfg(feature = "pg")]
     pub async fn stop_source(&self) {
         if let Some(gate) = &self.inner.source_gate {
             gate.write().await.take();
@@ -284,10 +309,13 @@ async fn worker<D: Send + Sync + 'static>(
             return;
         }
         let claiming = async {
-            match (&runtime.store.inner, &runtime.source_gate) {
-                (StoreInner::Postgres(pg), Some(gate)) => pg.claim_from(&runtime.build, gate).await,
-                _ => runtime.store.backend().claim(&runtime.build).await,
+            #[cfg(feature = "pg")]
+            if let (StoreInner::Postgres(pg), Some(gate)) =
+                (&runtime.store.inner, &runtime.source_gate)
+            {
+                return pg.claim_from(&runtime.build, gate).await;
             }
+            runtime.store.backend().claim(&runtime.build).await
         };
         // A hard-stopped worker drops an in-flight claim (a claim dropped before commit rolls back;
         // one already committed recovers on lease lapse). A graceful drain does NOT cancel an

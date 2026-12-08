@@ -1,0 +1,15 @@
+// EXPECT: SILENT churn
+// MISUSE: (weight audit pressure test; revision 2's behaviour.) Identifiers are not normalised to NFC, so "caf<U+00E9>" and
+//   "cafe<U+0301>" are two attestors with two roles for one job. Fails safe (a re-ask, never a wrong answer), the same class as c41
+//   (two spellings of one question). The names are written in code as `'static` strings, so the second spelling needs a person to
+//   type it; a `labeller` or a `version` read at run time is where it could arrive.
+use misuse::*;
+fn main() {
+    let nfc = Attestor::<Word, u64>::service(origin!(), "caf\u{e9}", "1").unwrap();
+    let nfd = Attestor::<Word, u64>::service(origin!(), "cafe\u{301}", "1").unwrap();
+    if nfc.id() != nfd.id() && nfc.identity().role() != nfd.identity().role() {
+        silent("churn", "two spellings of one name are two attestors and two roles");
+    } else {
+        runtime("the two spellings are one attestor");
+    }
+}

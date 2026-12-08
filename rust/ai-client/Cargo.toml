@@ -1,0 +1,56 @@
+# ai-client: typed model calls through the caller's budget (docs/plans/v2/design/2026-10-06-ai-client.md, rev 11).
+[package]
+name = "ai-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+
+[lib]
+name = "ai_client"
+path = "src/lib.rs"
+
+[features]
+# Scripted vendors for the contract tests; a dev-dependency feature, never a production one.
+fakes = []
+
+[dependencies]
+# default-features = false: the organ build, so no sqlx comes in with an organ (budget lib.rs); the app's build unifies `pg` back in.
+budget = { path = "../budget", default-features = false }
+clock.workspace = true
+# The `Choices` derive: a sibling crate because a proc-macro crate can export nothing else.
+ai-client-derive = { path = "derive" }
+serde.workspace = true
+serde_json.workspace = true
+# The check on a tool's arguments: the schema as declared, draft 2020-12, default features off so no remote `$ref` is ever fetched. The version the workspace pins and group-summary already uses.
+jsonschema.workspace = true
+# preserve_order: a field reorder must move a prompt's digest, which needs the schema's keys in declared order (design 2.2 item 9, test (g)).
+schemars = { version = "1", features = ["preserve_order"] }
+sha2.workspace = true
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+async-trait.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+# rustls and not the platform's TLS: one TLS stack across the container image. No json feature: bodies are built and read by hand so a reply's text never passes through a helper that formats it.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+# The audio seam (design 2.4 item 2): `transcribe` takes any `http_body::Body` with an exact length, so this crate names no storage crate and no fetcher. `http_body::Body` and `bytes::Bytes` are in its public bound; one http-body 1.x, http-body-util 0.1 and bytes 1 across the lock file is what lets a caller's body and reqwest's meet.
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+# `read_picture` sends a page as a base64 data URL inside the request (OpenRouter's `file_data`). The same 0.22 the lock file already holds.
+base64 = "0.22"
+
+[dev-dependencies]
+# What a contract test needs: a ledger that can be scripted, a clock that can be moved, and a runtime whose time can be paused.
+budget = { path = "../budget", default-features = false, features = ["fakes"] }
+clock = { workspace = true, features = ["testkit"]  }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "test-util"] }
+ai-client = { path = ".", features = ["fakes"] }
+# The recorder in tests/span_parent.rs: a registry that keeps every span's parent and number. The same two features trace-export uses, so no new package enters the lock file.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# The walls in tests/ui.rs: a give-up with no seconds or no record must not compile. Already in the lock file (budget and inquiry use it).
+trybuild = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "attest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.78"
+description = "Answers with provenance: canonical question ids, attestor ids, typed answers, currency checks that say why, and records whose ids are checksums (nothing signs a row)."
+
+[dependencies]
+attest-derive = { path = "derive" }
+serde.workspace = true
+sha2.workspace = true
+# Names (attestor names, labellers, state names and versions) are checked with the Unicode consortium's own data, not a list
+# of ours: `unicode-security` is UTS #39 (identifier profile, restriction levels, mixed scripts), `unicode-normalization` is NFC.
+# Both are the unicode-rs organisation's crates; this crate keeps no table of characters, scripts or lookalikes.
+unicode-security.workspace = true
+unicode-normalization.workspace = true
+# The mint-time round trip (an answer must read back as itself) is checked through JSON, the format
+# every serde user can write; see `Attestation::mint`. `float_roundtrip` is ours, not the caller's:
+# without it serde_json parses some f64 one ULP off, so a tenth or more of random float answers
+# fail the round trip and are refused for good, and which ones depends on whether ANY crate in the
+# build graph turned the feature on (cargo unifies features). A feature only ever adds, so asking
+# for it here makes the behaviour the same in every build.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+error[E0373]: closure may outlive the current function, but it borrows `request`, which is owned by the current function
+ --> tests/ui/pay_closure_must_own_what_it_uses.rs:8:22
+  |
+8 |     let _ = s.pay(P, || async { let _ = &request; Ok::<R, E>(R) }).await;
+  |                      ^^                  ------- `request` is borrowed here
+  |                      |
+  |                      may outlive borrowed value `request`
+  |
+note: function requires argument type to outlive `'static`
+ --> tests/ui/pay_closure_must_own_what_it_uses.rs:8:13
+  |
+8 |     let _ = s.pay(P, || async { let _ = &request; Ok::<R, E>(R) }).await;
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: to force the closure to take ownership of `request` (and any other referenced variables), use the `move` keyword
+  |
+8 |     let _ = s.pay(P, move || async { let _ = &request; Ok::<R, E>(R) }).await;
+  |                      ++++

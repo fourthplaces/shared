@@ -1,0 +1,5 @@
+error[E0599]: no method named `with_cap` found for reference `&budget::ledger::Allowance` in the current scope
+ --> tests/ui/allowance_has_no_with_cap.rs:5:15
+  |
+5 |     let _ = a.with_cap(key, async |_spend| ()).await;
+  |               ^^^^^^^^ method not found in `&budget::ledger::Allowance`

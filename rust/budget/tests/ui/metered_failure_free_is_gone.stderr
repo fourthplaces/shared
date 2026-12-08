@@ -1,0 +1,11 @@
+error[E0599]: no associated function or constant named `free` found for struct `MeteredFailure<T>` in the current scope
+ --> tests/ui/metered_failure_free_is_gone.rs:2:37
+  |
+2 | fn main() { let _ = MeteredFailure::free(1u8); }
+  |                                     ^^^^ associated function or constant not found in `MeteredFailure<_>`
+  |
+note: if you're trying to build a new `MeteredFailure<_>`, consider using `MeteredFailure::<T>::new` which returns `MeteredFailure<_>`
+ --> src/cost.rs
+  |
+  |     pub fn new(value: T, cost: FailCost) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

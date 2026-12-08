@@ -1,0 +1,187 @@
+== round 1 ==
+  [learn] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [prove] miss
+  [override] miss
+  [ship] miss
+r1: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [learn] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [prove] miss
+  [override] miss
+  [ship] miss
+r1: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [learn] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [prove] miss
+  [override] miss
+  [ship] miss
+r1: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Hold)
+calls: apply+12 case+12 gold+12 learn+3 prove+3 ship+3
+== reload, nothing changed ==
+  [override] miss
+r1b: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [override] miss
+r1b: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [override] miss
+r1b: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Hold)
+calls: []
+== person overrides the Hold on the Listing stencil ==
+  [override] miss
+r1c: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [override] miss
+r1c: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [ship] stored row not current: what the answer rests on moved: it rested on [nothing] that it no longer does, and now rests on [answer person: human ana (p3_stencil) on in1:d8c3d1dc said an1:cc2b3f94]
+r1c: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Ship)
+calls: ship+1
+== learner prompt v2, same stencils ==
+  [learn] attestor moved (role row exists, old answer shown while refreshing)
+  [override] miss
+r2: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [learn] attestor moved (role row exists, old answer shown while refreshing)
+  [override] miss
+r2: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [learn] attestor moved (role row exists, old answer shown while refreshing)
+r2: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Ship)
+calls: learn+3
+== apply function v2 (same behaviour) ==
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [override] miss
+r3: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [override] miss
+r3: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+  [apply] attestor moved (role row exists, old answer shown while refreshing)
+r3: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Ship)
+calls: apply+12
+== one more sample page for news/Article (same stencil learned) ==
+  [learn] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [prove] miss
+  [override] miss
+  [ship] miss
+r4: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [override] miss
+r4: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+r4: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Ship)
+calls: apply+5 case+5 learn+1 prove+1 ship+1
+== gold relabelled under guide-2 (same fields) ==
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [override] miss
+r5: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [override] miss
+r5: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [gold] attestor moved (role row exists, old answer shown while refreshing)
+  [override] attestor moved (role row exists, old answer shown while refreshing)
+  [ship] stored row not current: what the answer rests on moved: it rested on [answer person: human ana (p3_stencil) on in1:d8c3d1dc said an1:cc2b3f94] that it no longer does, and now rests on [nothing]
+r5: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Hold)
+calls: gold+12 ship+1
+== news.example redesigned: old stencil on new pages vs relearned ==
+  [learn] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [apply] miss
+  [gold] miss
+  [case] miss
+  [prove] miss
+  [override] miss
+  [ship] miss
+r6: news.example Article: proof=Some(Proof { matched: 5, total: 5, ok: true }) decision=Some(Ship)
+  [override] miss
+r6: city.example Article: proof=Some(Proof { matched: 4, total: 5, ok: true }) decision=Some(Ship)
+  [override] attestor moved (role row exists, old answer shown while refreshing)
+r6: news.example Listing: proof=Some(Proof { matched: 0, total: 2, ok: false }) decision=Some(Hold)
+calls: apply+5 case+5 gold+5 learn+1 prove+1 ship+1
+== drift: OLD stencil (learned before redesign) applied to redesigned pages ==
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [apply] miss
+  [case] miss
+  [prove] miss
+  [override] miss
+  [ship] miss
+drift: news.example Article: proof=Some(Proof { matched: 0, total: 5, ok: false }) decision=Some(Hold)
+calls: apply+5 case+5 prove+1 ship+1
+== probes ==
+samples order/repeats ignored: true
+form is part of the question: true
+wrong-site stencil REFUSED (permanent=true): no attestation was produced, and asking again will not change that: the answer held in `stencil` is about in1:3b81c9a1c53fe51cc0a9e217e9e8e16106391a08cb585b58ab9ec832c07ec8d7, but this question says it is about in1:5e765925edb977a87369b64385142c65a459a9eaa0439ffb8aa6400a44dd1bbc
+InputId::of on a 2 MiB page: 63.693541ms
+InputId::of(ApplyQ embedding a 4 MB LearnQ) x10 (incl clone): 2.445216416s

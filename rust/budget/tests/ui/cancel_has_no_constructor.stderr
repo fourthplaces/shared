@@ -1,0 +1,11 @@
+error[E0599]: no associated function or constant named `new` found for struct `budget::Cancel` in the current scope
+ --> tests/ui/cancel_has_no_constructor.rs:4:13
+  |
+4 |     Cancel::new()
+  |             ^^^ associated function or constant not found in `budget::Cancel`
+  |
+help: there is a method `now` with a similar name
+  |
+4 -     Cancel::new()
+4 +     Cancel::now()
+  |

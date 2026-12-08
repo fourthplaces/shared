@@ -1,0 +1,13 @@
+error[E0308]: `match` arms have incompatible types
+ --> tests/ui/skipped_is_not_billed.rs:5:29
+  |
+3 | /     match o {
+4 | |         Once::Sent(b) => b,
+  | |                          - this is found to be of type `budget::Billed<T>`
+5 | |         Once::Skipped(s) => s,
+  | |                             ^ expected `Billed<T>`, found `Skipped`
+6 | |     }
+  | |_____- `match` arms have incompatible types
+  |
+  = note: expected struct `budget::Billed<T>`
+             found struct `budget::Skipped`

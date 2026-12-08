@@ -1,0 +1,16 @@
+error[E0599]: no associated function or constant named `default` found for struct `Price` in the current scope
+ --> tests/ui/price_has_no_default.rs:1:36
+  |
+1 | fn main() { let _ = budget::Price::default(); }
+  |                                    ^^^^^^^ associated function or constant not found in `Price`
+  |
+note: if you're trying to build a new `Price` consider using one of the following associated functions:
+      Price::lit
+      Price::new
+ --> src/usd.rs
+  |
+  |     pub const fn lit(s: &'static str) -> Price {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn new(u: Usd) -> Result<Price, HoldError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

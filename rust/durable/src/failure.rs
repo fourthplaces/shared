@@ -60,8 +60,15 @@ impl Error {
         }
     }
 }
+#[cfg(feature = "pg")]
 impl From<sqlx::Error> for Error {
     fn from(value: sqlx::Error) -> Self {
+        Self::Storage(value.to_string())
+    }
+}
+#[cfg(feature = "sqlite")]
+impl From<rusqlite::Error> for Error {
+    fn from(value: rusqlite::Error) -> Self {
         Self::Storage(value.to_string())
     }
 }

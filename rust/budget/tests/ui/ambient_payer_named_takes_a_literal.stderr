@@ -1,0 +1,12 @@
+error[E0597]: `per_boot` does not live long enough
+ --> tests/ui/ambient_payer_named_takes_a_literal.rs:4:33
+  |
+3 |     let per_boot = format!("signin-{}", uuid::Uuid::new_v4());
+  |         -------- binding `per_boot` declared here
+4 |     let _ = AmbientPayer::named(&per_boot);
+  |             --------------------^^^^^^^^^-
+  |             |                   |
+  |             |                   borrowed value does not live long enough
+  |             argument requires that `per_boot` is borrowed for `'static`
+5 | }
+  | - `per_boot` dropped here while still borrowed

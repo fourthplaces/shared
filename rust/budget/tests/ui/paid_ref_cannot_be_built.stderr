@@ -1,0 +1,26 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/paid_ref_cannot_be_built.rs:2:21
+  |
+2 | fn main() { let _ = PaidRef(ReservationId::for_new_row()); let _ = PaidRef::new(ReservationId::for_new_row()); }
+  |                     ^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/ids.rs
+  |
+  | pub struct PaidRef(ReservationId);
+  |                    ^^^^^^^^^^^^^ private field
+help: you might have meant to use the `new` associated function
+  |
+2 | fn main() { let _ = PaidRef::new(ReservationId::for_new_row()); let _ = PaidRef::new(ReservationId::for_new_row()); }
+  |                            +++++
+
+error[E0624]: associated function `new` is private
+ --> tests/ui/paid_ref_cannot_be_built.rs:2:77
+  |
+2 | fn main() { let _ = PaidRef(ReservationId::for_new_row()); let _ = PaidRef::new(ReservationId::for_new_row()); }
+  |                                                                             ^^^ private associated function
+  |
+ ::: src/ids.rs
+  |
+  |     pub(crate) fn new(id: ReservationId) -> Self {
+  |     -------------------------------------------- private associated function defined here

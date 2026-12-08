@@ -1,0 +1,11 @@
+error[E0404]: expected trait, found enum `Repeatable`
+ --> tests/ui/repeatable_is_a_kind_not_a_trait.rs:4:6
+  |
+4 | impl Repeatable for R {}
+  |      ^^^^^^^^^^ not a trait
+
+error[E0404]: expected trait, found enum `Effect`
+ --> tests/ui/repeatable_is_a_kind_not_a_trait.rs:5:6
+  |
+5 | impl Effect for R {}
+  |      ^^^^^^ not a trait

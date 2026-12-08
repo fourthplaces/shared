@@ -1,0 +1,21 @@
+error[E0053]: method `cost` has an incompatible type for trait
+ --> tests/ui/cost_of_an_error_cannot_be_a_call_cost.rs:3:40
+  |
+3 | impl Metered for R { fn cost(&self) -> FailCost { FailCost::unknown() } }
+  |                                        ^^^^^^^^ expected `CallCost`, found `budget::FailCost`
+  |
+  = note: expected signature `fn(&R) -> CallCost`
+             found signature `fn(&R) -> budget::FailCost`
+help: change the output type to match the trait
+  |
+3 - impl Metered for R { fn cost(&self) -> FailCost { FailCost::unknown() } }
+3 + impl Metered for R { fn cost(&self) -> CallCost { FailCost::unknown() } }
+  |
+
+error[E0046]: not all trait items implemented, missing: `Kind`
+ --> tests/ui/cost_of_an_error_cannot_be_a_call_cost.rs:3:1
+  |
+3 | impl Metered for R { fn cost(&self) -> FailCost { FailCost::unknown() } }
+  | ^^^^^^^^^^^^^^^^^^ missing `Kind` in implementation
+  |
+  = help: implement the missing item: `type Kind = /* Type */;`

@@ -1,0 +1,70 @@
+outage -> recorded nothing, permanent=false
+quote = Some(QuoteOut { total: Cents(123000), tier: Standard })
+offer = Some(Cents(118000))
+
+[baseline]
+  premium                                                CURRENT
+  quote                                                  CURRENT
+  override                                               CURRENT
+  offer                                                  CURRENT
+
+[the vendor ships 2026.10.2; same premium]
+  premium under 2026.10.2                                MISS (old row for role shows Given(Premium { base: Cents(120000) }))
+  quote rebuilt on prem2                                 CURRENT
+  offer                                                  CURRENT
+
+[the vendor ships 2026.10.3; new base 126000]
+  quote rebuilt on prem3                                 BasisChanged lost=[answer premium: service rating-api (quote) on in1:d084157c said an1:08d22e22] gained=[answer premium: service rating-api (quote) on in1:d084157c said an1:12d47748]
+  new quote Some(QuoteOut { total: Cents(129150), tier: Standard })
+  override of OLD quote when quote moved                 MISS (never asked)
+  offer on new quote, old override                       REFUSED, no id: the answer held in `adjust` is about in1:ddc0f08a53ac50ab4201b0363f199c4e9f4d6db68899c938c06e1905777f1ea4, but this question says it is about in1:ec8c26328144960bae60fa2bd5f3fab14acff8c3f7e392bc2dc8a7bc5cdb06bd
+
+[an override for quote X applied to quote Y: does anything object?]
+  offer with the old quote's override  REFUSED (permanent=true): no attestation was produced, and asking again will not change that: the answer held in `adjust` is about in1:ddc0f08a53ac50ab4201b0363f199c4e9f4d6db68899c938c06e1905777f1ea4, but this question says it is about in1:ec8c26328144960bae60fa2bd5f3fab14acff8c3f7e392bc2dc8a7bc5cdb06bd
+  honest offer on new quote            = Some(Cents(129150))
+  that mismatched offer, read back                       REFUSED, no id: the answer held in `adjust` is about in1:ddc0f08a53ac50ab4201b0363f199c4e9f4d6db68899c938c06e1905777f1ea4, but this question says it is about in1:ec8c26328144960bae60fa2bd5f3fab14acff8c3f7e392bc2dc8a7bc5cdb06bd
+  adj.input() == InputId::of(&ov_q(&qt3))? false  (no hand check needed: the question holds the override of the quote it holds)
+
+[next day: rate_day moves]
+  premium on 2026-10-04                                  BasisChanged lost=[state rate_day: rate-day@2026-10-03 (value 00cb166b)] gained=[state rate_day: rate-day@2026-10-04 (value c7d1e55c)]
+  same InputId as 10-03? true
+
+[tax: MN bps 250 -> 275]
+  quote at 275bp                                         BasisChanged lost=[state tax: tax-mn@2026Q4 (value 8036866f)] gained=[state tax: tax-mn@2026Q4 (value ca298155)]
+[tax: unrelated ZIP's slice changes -> not in our question at all]
+  (we hold only the MN slice, so nothing to check)
+
+[eligibility threshold: min_age 18 -> 21 (different question) and age 34 stays eligible]
+  eligibility min_age=21                                 MISS (never asked)
+  same answer digest as min_age=18? true
+  quote on eligibility@21 (same words)                   MISS (never asked)
+
+[eligibility code revised to v2]
+  eligibility v2                                         MISS (old row for role shows Given(Eligible))
+
+[model re-reads notes: now Elevated]
+  quote with tier2                                       BasisChanged lost=[answer tier: model uw-notes (quote) on in1:0c27454d said an1:2d5d09e9] gained=[answer tier: model uw-notes (quote) on in1:0c27454d said an1:2c4fa962]
+  new quote = Some(QuoteOut { total: Cents(166050), tier: Elevated })
+  offer with old override on new quote                   REFUSED, no id: the answer held in `adjust` is about in1:ddc0f08a53ac50ab4201b0363f199c4e9f4d6db68899c938c06e1905777f1ea4, but this question says it is about in1:b14e0483a5a2d464ae3efdbd9d99e2bd793737440f61d39d8015e48c03fd449c
+  override targeting the new quote (new row?)            MISS (never asked)
+
+[ineligible applicant -> NotGiven chain]
+  eligibility = Some(Ineligible(TooYoung))
+  quote answer = NotGiven { detail: "ineligible" }
+
+[Cents vs Dollars: documented hole]
+  120000 cents served as current Some(PremiumD { base: Dollars(120000) }) dollars
+
+[adding an optional field to the answer, service bumped]
+  old row via skip-type: unverified = Given(PremiumV2 { base: Cents(120000), discount: None }); into_current -> AttestorChanged
+  no-skip type: UNREADABLE stored answer does not match its digest: the row was edited, the answer type's shape changed without a new attestor version, or the answer type does not serialize in a fixed order (a HashSet: use a Vec or a BTreeSet) at line 1 column 478
+
+[integer widths]
+  u32 row read as u64: true
+  u32 row read as i64: true
+
+[registry rows]
+{"kind":"service","origin":"quote","name":"rating-api","version":"2026.10.1"}
+{"kind":"human","origin":"quote","labeller":"uw:12","guidelines":"uw-manual-2026Q4"}
+{"kind":"function","origin":"quote","name":"quote","version":"1"}
+{"format":"attest/1","input":"in1:0c7c26fcea33dc033b40a15045913de47ab1f588a07672a6cfda597e29b8c957","attestor":"at1:50d2f8242cbf566c5a8bccc680124891d941d237669f75b561ab5afeda86d5aa","basis":{"upstream":[{"path":"eligibility","input":"in1:fa20322f119193d6edfeb354d1ebbba623f39fa2a0bf01b0de6e907a3fec75b9","role":{"kind":"function","origin":"quote","name":"eligibility"},"answer":"an1:639892634175ad6a4ca8b98acc6b5d95dd5c4a4a93a710e59d003d33a5e22372"},{"path":"premium","input":"in1:d084157c544d195ce9646b62fa80d1cd8987b57305f0a8e1f48c572643e43d18","role":{"kind":"service","origin":"quote","name":"rating-api"},"answer":"an1:08d22e22e3b1f04d19b02b3d29fcab612d63b48e2366348e9dba1552059e8416"},{"path":"

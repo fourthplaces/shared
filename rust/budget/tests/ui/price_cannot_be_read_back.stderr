@@ -1,0 +1,10 @@
+error[E0624]: method `usd` is private
+ --> tests/ui/price_cannot_be_read_back.rs:1:45
+  |
+1 | fn main() { let _ = budget::Price::lit("1").usd(); }
+  |                                             ^^^ private method
+  |
+ ::: src/usd.rs
+  |
+  |     pub(crate) fn usd(self) -> Usd {
+  |     ------------------------------ private method defined here

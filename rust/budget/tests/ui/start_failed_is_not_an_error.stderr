@@ -1,0 +1,10 @@
+error[E0277]: `?` couldn't convert the error: `StartFailed: std::error::Error` is not satisfied
+ --> tests/ui/start_failed_is_not_an_error.rs:4:42
+  |
+4 |     s.with_room(P, |_job| async {}).await?;
+  |     -------------------------------------^ the trait `std::error::Error` is not implemented for `StartFailed`
+  |     |
+  |     this has type `Result<_, StartFailed>`
+  |
+  = note: the question mark operation (`?`) implicitly performs a conversion on the error value using the `From` trait
+  = note: required for `Box<dyn std::error::Error>` to implement `From<StartFailed>`

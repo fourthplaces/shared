@@ -1,0 +1,53 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/metered_wrappers_have_no_field_constructor.rs:1:21
+  |
+1 | fn main() { let _ = budget::MeteredFailure(1u8, todo!()); let _ = budget::MeteredReply(1u8, todo!()); }
+  |                     ^^^^^^^^^^^^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/cost.rs
+  |
+  | pub struct MeteredFailure<T>(T, FailCost);
+  |                              ^  ^^^^^^^^ private field
+  |                              |
+  |                              private field
+help: you might have meant to use the `new` associated function
+  |
+1 | fn main() { let _ = budget::MeteredFailure::new(1u8, todo!()); let _ = budget::MeteredReply(1u8, todo!()); }
+  |                                           +++++
+
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/metered_wrappers_have_no_field_constructor.rs:1:67
+  |
+1 | fn main() { let _ = budget::MeteredFailure(1u8, todo!()); let _ = budget::MeteredReply(1u8, todo!()); }
+  |                                                                   ^^^^^^^^^^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/cost.rs
+  |
+  | pub struct MeteredReply<T>(T, CallCost);
+  |                            ^  ^^^^^^^^ private field
+  |                            |
+  |                            private field
+help: you might have meant to use the `new` associated function
+  |
+1 | fn main() { let _ = budget::MeteredFailure(1u8, todo!()); let _ = budget::MeteredReply::new(1u8, todo!()); }
+  |                                                                                       +++++
+
+warning: unreachable call
+ --> tests/ui/metered_wrappers_have_no_field_constructor.rs:1:21
+  |
+1 | fn main() { let _ = budget::MeteredFailure(1u8, todo!()); let _ = budget::MeteredReply(1u8, todo!()); }
+  |                     ^^^^^^^^^^^^^^^^^^^^^^      ------- any code following this expression is unreachable
+  |                     |
+  |                     unreachable call
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable call
+ --> tests/ui/metered_wrappers_have_no_field_constructor.rs:1:67
+  |
+1 | fn main() { let _ = budget::MeteredFailure(1u8, todo!()); let _ = budget::MeteredReply(1u8, todo!()); }
+  |                                                                   ^^^^^^^^^^^^^^^^^^^^      ------- any code following this expression is unreachable
+  |                                                                   |
+  |                                                                   unreachable call

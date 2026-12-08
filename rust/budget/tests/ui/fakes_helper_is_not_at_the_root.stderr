@@ -1,0 +1,11 @@
+error[E0425]: cannot find value `usd_of` in crate `budget`
+ --> tests/ui/fakes_helper_is_not_at_the_root.rs:1:29
+  |
+1 | fn main() { let _ = budget::usd_of; let _ = budget::test_key; }
+  |                             ^^^^^^ not found in `budget`
+
+error[E0425]: cannot find value `test_key` in crate `budget`
+ --> tests/ui/fakes_helper_is_not_at_the_root.rs:1:53
+  |
+1 | fn main() { let _ = budget::usd_of; let _ = budget::test_key; }
+  |                                                     ^^^^^^^^ not found in `budget`

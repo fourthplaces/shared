@@ -1,0 +1,10 @@
+error[E0624]: method `successor` is private
+ --> tests/ui/successor_is_private.rs:2:50
+  |
+2 | fn main() { let _ = ReservationId::for_new_row().successor(); }
+  |                                                  ^^^^^^^^^ private method
+  |
+ ::: src/ids.rs
+  |
+  |     pub(crate) fn successor(self) -> ReservationId {
+  |     ---------------------------------------------- private method defined here

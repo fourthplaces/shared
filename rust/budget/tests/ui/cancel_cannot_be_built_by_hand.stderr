@@ -1,0 +1,5 @@
+error[E0451]: field `off` of struct `budget::Cancel` is private
+ --> tests/ui/cancel_cannot_be_built_by_hand.rs:5:14
+  |
+5 |     Cancel { off: Default::default() }
+  |              ^^^ private field

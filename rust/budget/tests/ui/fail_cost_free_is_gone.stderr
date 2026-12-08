@@ -1,0 +1,20 @@
+error[E0599]: no associated function or constant named `free` found for struct `FailCost` in the current scope
+ --> tests/ui/fail_cost_free_is_gone.rs:2:31
+  |
+2 | fn main() { let _ = FailCost::free(); }
+  |                               ^^^^ associated function or constant not found in `FailCost`
+  |
+note: if you're trying to build a new `FailCost` consider using one of the following associated functions:
+      FailCost::stated
+      FailCost::not_acted_on
+      FailCost::unknown
+ --> src/cost.rs
+  |
+  |     pub fn stated(u: Usd) -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn not_acted_on(proof: NotActedOn) -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn unknown() -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

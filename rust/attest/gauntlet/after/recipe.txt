@@ -1,0 +1,27 @@
+kcal flour=Given(728) sugar=Given(387) oil=NotGiven { detail: "item not in table" }
+total/serving = Some(278)
+1. same words under new prompt -> kcal current? true
+    stale: basis changed
+2. different words -> kcal current? false
+    stale: basis changed
+3. unrelated row changed, label bumped -> flour kcal current? false
+3b. same table -> current? true
+    stale: basis changed
+3c. flour row edited, label unchanged -> current? false
+    stale: basis changed
+4. oil added -> oil kcal current? false
+    stale: basis changed
+5. person's parse (different grams) -> kcal current? false
+    stale: basis changed
+5b. person agrees with model -> kcal current? false
+6. kcal v2 same key present? false
+    stale: basis changed
+7. total after flour changed -> current? false
+7b. total, line order swapped -> current? false
+7c. total, unchanged -> current? true
+8. `set` Vec: [flour] row vs [flour, flour] question -> served as current? true  (true answer Some(728), stored Some(728))
+8b. ordered Vec: [flour] row vs [flour, flour] -> current? false
+9. reloaded 6 rows; flour kcal current? true
+9b. tampered row read: Err("stored answer does not match its digest: the row was edited,")
+10. mixed-up upstream: flour line over sugar parse -> ask ok? false; stored flour row current? false
+    refused: no attestation was produced, and asking again will not change that: the answer held in `parsed` is about in1:1254f0af1f07ab811760f4bf348f2dbcfc8c81df69bd2d368a081c0af902c3c0, but this question says it is about in1:74647a840bec1bc38a0795f82fdbc0f10eba4d5685a4b772647d152e844f91f8

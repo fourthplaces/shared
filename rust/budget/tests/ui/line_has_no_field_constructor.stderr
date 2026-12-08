@@ -1,0 +1,10 @@
+error: cannot construct `budget::ledger::Line` with struct literal syntax due to private fields
+ --> tests/ui/line_has_no_field_constructor.rs:2:21
+  |
+2 | ... = Line { line_id: LineId::from_uuid(uuid::Uuid::new_v4()).unwrap(), unit_id: UnitId::from_uuid(uuid::Uuid::new_v4()).unwrap(), amount: budget::Usd::ZERO }; }
+  |       ^^^^   ---------------------------------------------------------  ---------------------------------------------------------  ------------------------- private field
+  |              |                                                          |
+  |              |                                                          private field
+  |              private field
+  |
+  = note: ...and other private field `actual_cost` that was not provided

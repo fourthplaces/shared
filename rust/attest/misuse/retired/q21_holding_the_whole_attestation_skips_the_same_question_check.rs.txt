@@ -1,0 +1,17 @@
+// EXPECT: SILENT design
+// MISUSE: the README says to hold the whole Attestation when the attestor READS the upstream answer. That field never meets `same_question`, so the
+//   proofread of document two can rest on the translation of document one. ACCEPTED: the basis records exactly which translation it rested on (the
+//   row is honest, and today's question for document two is not current against it); use an `Upstream` and `same_question` where the check matters.
+//   Attack m18.
+use misuse::*;
+#[derive(Input)] #[input(kind = "q.doc.v1")] struct Doc(String);
+#[derive(Input)] #[input(kind = "q.proofread.v1")] struct Proofread { doc: Doc, #[input(upstream)] translation: Attestation<Doc, String> }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let t: Attestor<Doc, String> = Attestor::service(origin!(), "translate", "1")?;
+    let p: Attestor<Proofread, bool> = Attestor::service(origin!(), "proofread", "1")?;
+    let (one, two) = (Doc("one".into()), Doc("two".into()));
+    let t1 = t.record(&one, Answer::Given("un".into()))?;
+    let wrong = p.record(&Proofread { doc: two, translation: t1 }, Answer::Given(true));
+    match wrong { Ok(_) => silent("design", "a proofread of document two rests on the translation of document one, and records"), Err(_) => runtime("refused") }
+    Ok(())
+}

@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/allowance_takes_an_allowance_key.rs:5:28
+  |
+5 |     let _ = l.allowance(p, k, Usd::dollars(1)).await;
+  |               ---------    ^ expected `&AllowanceKey`, found `&WorkKey`
+  |               |
+  |               arguments to this method are incorrect
+  |
+  = note: expected reference `&AllowanceKey`
+             found reference `&WorkKey`
+note: method defined here
+ --> src/cap/run.rs
+  |
+  |     async fn allowance(
+  |              ^^^^^^^^^

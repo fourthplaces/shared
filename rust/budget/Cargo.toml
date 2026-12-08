@@ -1,0 +1,44 @@
+# budget: the v2 budget organ (docs/plans/v2/organs/budget.contract.md). It lives in the v2 workspace
+# (`v2/Cargo.toml`, R85), so its package name is the final name: no `-v2` suffix, no `modules/` path.
+[package]
+name = "budget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+
+[lib]
+name = "budget"
+path = "src/lib.rs"
+
+[features]
+# `pg` is the default because it is the one that carries sqlx (contract section 2: sqlx only behind `pg`).
+default = ["pg"]
+pg = ["dep:sqlx"]
+fakes = []
+# The contract suite lives inside the crate so it can drive the crate-private engine.
+contract-suite = ["fakes", "pg", "dep:tracing-core"]
+
+[dependencies]
+uuid = { version = "1", features = ["v4", "v5"] }
+chrono.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tracing.workspace = true
+tracing-core = { version = "0.1", optional = true }
+sqlx = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Self dev-dependency: tests, examples and the contract suite get `fakes`, `contract-suite`
+# and `pg` without a normal build ever seeing them (resolver 2).
+budget = { path = ".", features = ["pg", "fakes", "contract-suite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "rt", "sync", "time"] }
+proptest.workspace = true
+trybuild = "1"
+serde = { workspace = true }
+
+[lints]
+workspace = true

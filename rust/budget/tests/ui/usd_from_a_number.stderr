@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/usd_from_a_number.rs:1:39
+  |
+1 | fn main() { let _ = budget::Usd::from(5_000u32); }
+  |                     ----------------- ^^^^^^^^ expected `Usd`, found `u32`
+  |                     |
+  |                     arguments to this function are incorrect
+  |
+note: associated function defined here
+ --> $RUST/core/src/convert/mod.rs
+  |
+  |     fn from(value: T) -> Self;
+  |        ^^^^

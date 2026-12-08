@@ -1,0 +1,70 @@
+error[E0277]: the trait bound `Hold: From<budget::Usd>` is not satisfied
+ --> tests/ui/pay_takes_a_price_not_a_usd.rs:3:19
+  |
+3 |     let _ = s.pay(Usd::dollars(1), || async { Ok::<R, E>(R) }).await;
+  |               --- ^^^^^^^^^^^^^^^ the trait `From<budget::Usd>` is not implemented for `Hold`
+  |               |
+  |               required by a bound introduced by this call
+  |
+help: the trait `From<budget::Usd>` is not implemented for `Hold`
+      but trait `From<Price>` is implemented for it
+ --> src/usd.rs
+  |
+  | impl From<Price> for Hold {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `Price`, found `budget::Usd`
+  = note: required for `budget::Usd` to implement `Into<Hold>`
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+  |         &self,
+  |         price: impl Into<Hold>,
+  |                     ^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0277]: the trait bound `Hold: From<budget::Usd>` is not satisfied
+ --> tests/ui/pay_takes_a_price_not_a_usd.rs:3:13
+  |
+3 |     let _ = s.pay(Usd::dollars(1), || async { Ok::<R, E>(R) }).await;
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `From<budget::Usd>` is not implemented for `Hold`
+  |
+help: the trait `From<budget::Usd>` is not implemented for `Hold`
+      but trait `From<Price>` is implemented for it
+ --> src/usd.rs
+  |
+  | impl From<Price> for Hold {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `Price`, found `budget::Usd`
+  = note: required for `budget::Usd` to implement `Into<Hold>`
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+  |         &self,
+  |         price: impl Into<Hold>,
+  |                     ^^^^^^^^^^ required by this bound in `Spend::pay`
+
+error[E0277]: the trait bound `Hold: From<budget::Usd>` is not satisfied
+ --> tests/ui/pay_takes_a_price_not_a_usd.rs:3:64
+  |
+3 |     let _ = s.pay(Usd::dollars(1), || async { Ok::<R, E>(R) }).await;
+  |                                                                ^^^^^ the trait `From<budget::Usd>` is not implemented for `Hold`
+  |
+help: the trait `From<budget::Usd>` is not implemented for `Hold`
+      but trait `From<Price>` is implemented for it
+ --> src/usd.rs
+  |
+  | impl From<Price> for Hold {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `Price`, found `budget::Usd`
+  = note: required for `budget::Usd` to implement `Into<Hold>`
+note: required by a bound in `budget::Spend::pay`
+ --> src/spend.rs
+  |
+  |     pub async fn pay<T, E, F, Fut>(
+  |                  --- required by a bound in this associated function
+  |         &self,
+  |         price: impl Into<Hold>,
+  |                     ^^^^^^^^^^ required by this bound in `Spend::pay`

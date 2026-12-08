@@ -1,0 +1,16 @@
+error: unused `budget::Capped` that must be used
+ --> tests/ui/capped_is_must_use.rs:5:5
+  |
+5 |     a.with_work(k, async |_spend| ()).await?;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: value may hold a PayError::OutOfMoney; read it, and read `cap_spent`
+note: the lint level is defined here
+ --> tests/ui/capped_is_must_use.rs:2:9
+  |
+2 | #![deny(unused_must_use)]
+  |         ^^^^^^^^^^^^^^^
+help: use `let _ = ...` to ignore the resulting value
+  |
+5 |     let _ = a.with_work(k, async |_spend| ()).await?;
+  |     +++++++

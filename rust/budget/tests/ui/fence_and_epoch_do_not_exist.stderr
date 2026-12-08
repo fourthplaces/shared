@@ -1,0 +1,7 @@
+error[E0432]: unresolved imports `budget::Epoch`, `budget::FenceRefusal`
+ --> tests/ui/fence_and_epoch_do_not_exist.rs:2:14
+  |
+2 | use budget::{Epoch, FenceRefusal};
+  |              ^^^^^  ^^^^^^^^^^^^ no `FenceRefusal` in the root
+  |              |
+  |              no `Epoch` in the root

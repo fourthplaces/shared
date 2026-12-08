@@ -1,0 +1,11 @@
+error[E0599]: no method named `settle` found for reference `&budget::Spend` in the current scope
+ --> tests/ui/spend_has_no_settle_or_void.rs:1:29
+  |
+1 | fn f(s: &budget::Spend) { s.settle(); s.void(); }
+  |                             ^^^^^^ method not found in `&budget::Spend`
+
+error[E0599]: no method named `void` found for reference `&budget::Spend` in the current scope
+ --> tests/ui/spend_has_no_settle_or_void.rs:1:41
+  |
+1 | fn f(s: &budget::Spend) { s.settle(); s.void(); }
+  |                                         ^^^^ method not found in `&budget::Spend`

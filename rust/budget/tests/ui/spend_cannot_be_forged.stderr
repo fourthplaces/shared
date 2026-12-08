@@ -1,0 +1,29 @@
+error: cannot construct `budget::Spend` with struct literal syntax due to private fields
+ --> tests/ui/spend_cannot_be_forged.rs:1:21
+  |
+1 | fn main() { let _ = budget::Spend { inner: todo!() }; }
+  |                     ^^^^^^^^^^^^^   -------------- private field
+  |
+  = note: ...and other private field `day_refusal` that was not provided
+help: you might have meant to use an associated function to build this type
+  |
+1 - fn main() { let _ = budget::Spend { inner: todo!() }; }
+1 + fn main() { let _ = budget::Spend::new(_, _, _, _, _, _); }
+  |
+1 - fn main() { let _ = budget::Spend { inner: todo!() }; }
+1 + fn main() { let _ = budget::Spend::under(_, _, _, _, _, _, _); }
+  |
+1 - fn main() { let _ = budget::Spend { inner: todo!() }; }
+1 + fn main() { let _ = budget::Spend::fake_cap(_); }
+  |
+
+warning: unreachable expression
+ --> tests/ui/spend_cannot_be_forged.rs:1:21
+  |
+1 | fn main() { let _ = budget::Spend { inner: todo!() }; }
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^-------^^
+  |                     |                      |
+  |                     |                      any code following this expression is unreachable
+  |                     unreachable expression
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default

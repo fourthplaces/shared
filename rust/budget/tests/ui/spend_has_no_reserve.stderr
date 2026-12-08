@@ -1,0 +1,5 @@
+error[E0599]: no method named `reserve` found for reference `&budget::Spend` in the current scope
+ --> tests/ui/spend_has_no_reserve.rs:1:29
+  |
+1 | fn f(s: &budget::Spend) { s.reserve(); }
+  |                             ^^^^^^^ method not found in `&budget::Spend`

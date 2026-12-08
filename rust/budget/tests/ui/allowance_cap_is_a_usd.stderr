@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/allowance_cap_is_a_usd.rs:3:31
+  |
+3 |     let _ = l.allowance(p, k, 5).await;
+  |               ---------       ^ expected `Usd`, found integer
+  |               |
+  |               arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/cap/run.rs
+  |
+  |     async fn allowance(
+  |              ^^^^^^^^^

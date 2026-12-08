@@ -1,0 +1,24 @@
+error[E0603]: module `engine` is private
+ --> tests/ui/engine_module_is_private.rs:1:29
+  |
+1 | fn main() { let _ = budget::engine::NotSent::by_attempt; }
+  |                             ^^^^^^  ------- struct `NotSent` is not publicly re-exported
+  |                             |
+  |                             private module
+  |
+note: the module `engine` is defined here
+ --> src/lib.rs
+  |
+  | mod engine;
+  | ^^^^^^^^^^
+
+error[E0624]: associated function `by_attempt` is private
+ --> tests/ui/engine_module_is_private.rs:1:46
+  |
+1 | fn main() { let _ = budget::engine::NotSent::by_attempt; }
+  |                                              ^^^^^^^^^^ private associated function
+  |
+ ::: src/engine.rs
+  |
+  |     pub(crate) fn by_attempt(a: &Attempt) -> NotSent {
+  |     ------------------------------------------------ private associated function defined here

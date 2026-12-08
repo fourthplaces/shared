@@ -1,0 +1,25 @@
+error[E0432]: unresolved imports `budget::Engine`, `budget::Ticket`, `budget::Actual`, `budget::Attempt`, `budget::Route`, `budget::PendingClose`, `budget::InFlight`, `budget::NotSent`, `budget::Hub`
+ --> tests/ui/root_has_no_engine_types.rs:1:14
+  |
+1 | use budget::{Engine, Ticket, Actual, Attempt, Route, PendingClose, InFlight, NotSent, Hub};
+  |              ^^^^^^  ^^^^^^  ^^^^^^  ^^^^^^^  ^^^^^  ^^^^^^^^^^^^  ^^^^^^^^  ^^^^^^^  ^^^ no `Hub` in the root
+  |              |       |       |       |        |      |             |         |
+  |              |       |       |       |        |      |             |         no `NotSent` in the root
+  |              |       |       |       |        |      |             no `InFlight` in the root
+  |              |       |       |       |        |      no `PendingClose` in the root
+  |              |       |       |       |        no `Route` in the root
+  |              |       |       |       no `Attempt` in the root
+  |              |       |       no `Actual` in the root
+  |              |       no `Ticket` in the root
+  |              no `Engine` in the root
+  |
+help: a similar name exists in the module
+  |
+1 - use budget::{Engine, Ticket, Actual, Attempt, Route, PendingClose, InFlight, NotSent, Hub};
+1 + use budget::{engine, Ticket, Actual, Attempt, Route, PendingClose, InFlight, NotSent, Hub};
+  |
+help: a similar name exists in the module
+  |
+1 - use budget::{Engine, Ticket, Actual, Attempt, Route, PendingClose, InFlight, NotSent, Hub};
+1 + use budget::{Engine, Ticket, Actual, Attempt, Route, PendingClose, InFlight, NotSent, hub};
+  |

@@ -1,0 +1,45 @@
+error[E0599]: no associated function or constant named `default` found for struct `CallCost` in the current scope
+ --> tests/ui/call_cost_has_no_default.rs:1:39
+  |
+1 | fn main() { let _ = budget::CallCost::default(); let _ = budget::FailCost::default(); }
+  |                                       ^^^^^^^ associated function or constant not found in `CallCost`
+  |
+note: if you're trying to build a new `CallCost` consider using one of the following associated functions:
+      CallCost::stated
+      CallCost::at_price
+      CallCost::free
+      CallCost::unknown
+ --> src/cost.rs
+  |
+  |     pub fn stated(u: Usd) -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn at_price(p: Price) -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn free() -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn unknown() -> CallCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `default` found for struct `FailCost` in the current scope
+ --> tests/ui/call_cost_has_no_default.rs:1:76
+  |
+1 | fn main() { let _ = budget::CallCost::default(); let _ = budget::FailCost::default(); }
+  |                                                                            ^^^^^^^ associated function or constant not found in `FailCost`
+  |
+note: if you're trying to build a new `FailCost` consider using one of the following associated functions:
+      FailCost::stated
+      FailCost::not_acted_on
+      FailCost::unknown
+ --> src/cost.rs
+  |
+  |     pub fn stated(u: Usd) -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn not_acted_on(proof: NotActedOn) -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn unknown() -> FailCost {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

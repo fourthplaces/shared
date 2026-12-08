@@ -1,0 +1,63 @@
+error[E0599]: no associated function or constant named `fresh` found for struct `budget::ledger::Payer` in the current scope
+ --> tests/ui/named_ids_have_no_fresh.rs:2:28
+  |
+2 | fn main() { let _ = Payer::fresh(); let _ = AmbientPayer::fresh(); let _ = WorkKey::fresh(); let _ = AllowanceKey::fresh(); let _ =...
+  |                            ^^^^^ associated function or constant not found in `budget::ledger::Payer`
+  |
+note: if you're trying to build a new `budget::ledger::Payer` consider using one of the following associated functions:
+      budget::ledger::Payer::of
+      budget::ledger::Payer::named
+ --> src/ids.rs
+  |
+  |     pub fn of(n: &impl Noun) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn named(name: &'static str) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `fresh` found for struct `budget::ledger::AmbientPayer` in the current scope
+ --> tests/ui/named_ids_have_no_fresh.rs:2:59
+  |
+2 | ... let _ = AmbientPayer::fresh(); let _ = WorkKey::fresh(); let _ = AllowanceKey::fresh(); let _ = AllowanceId::fresh(); let _ = M...
+  |                           ^^^^^ associated function or constant not found in `budget::ledger::AmbientPayer`
+  |
+note: if you're trying to build a new `budget::ledger::AmbientPayer`, consider using `budget::ledger::AmbientPayer::named` which returns `budget::ledger::AmbientPayer`
+ --> src/ids.rs
+  |
+  |     pub fn named(name: &'static str) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `fresh` found for struct `budget::ledger::WorkKey` in the current scope
+ --> tests/ui/named_ids_have_no_fresh.rs:2:85
+  |
+2 | ...:fresh(); let _ = WorkKey::fresh(); let _ = AllowanceKey::fresh(); let _ = AllowanceId::fresh(); let _ = MeterId::fresh(); }
+  |                               ^^^^^ associated function or constant not found in `budget::ledger::WorkKey`
+
+error[E0599]: no associated function or constant named `fresh` found for struct `budget::ledger::AllowanceKey` in the current scope
+ --> tests/ui/named_ids_have_no_fresh.rs:2:116
+  |
+2 | ... let _ = AllowanceKey::fresh(); let _ = AllowanceId::fresh(); let _ = MeterId::fresh(); }
+  |                           ^^^^^ associated function or constant not found in `budget::ledger::AllowanceKey`
+  |
+note: if you're trying to build a new `budget::ledger::AllowanceKey` consider using one of the following associated functions:
+      budget::ledger::AllowanceKey::of
+      budget::ledger::AllowanceKey::named
+ --> src/ids.rs
+  |
+  |     pub fn of(n: &impl Noun) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn named(name: &'static str) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `fresh` found for struct `budget::ledger::AllowanceId` in the current scope
+ --> tests/ui/named_ids_have_no_fresh.rs:2:146
+  |
+2 | ...(); let _ = AllowanceId::fresh(); let _ = MeterId::fresh(); }
+  |                             ^^^^^ associated function or constant not found in `budget::ledger::AllowanceId`
+
+error[E0433]: cannot find type `MeterId` in this scope
+ --> tests/ui/named_ids_have_no_fresh.rs:2:163
+  |
+2 | ...esh(); let _ = AllowanceId::fresh(); let _ = MeterId::fresh(); }
+  |                                                 ^^^^^^^ use of undeclared type `MeterId`

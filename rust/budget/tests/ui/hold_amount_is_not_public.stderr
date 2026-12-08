@@ -1,0 +1,10 @@
+error[E0624]: method `amount` is private
+ --> tests/ui/hold_amount_is_not_public.rs:2:61
+  |
+2 | fn main() { let h: Hold = Price::lit("1").into(); let _ = h.amount(); }
+  |                                                             ^^^^^^ private method
+  |
+ ::: src/usd.rs
+  |
+  |     pub(crate) fn amount(self) -> Usd {
+  |     --------------------------------- private method defined here
