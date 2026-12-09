@@ -1132,6 +1132,7 @@ async fn pay_once_cancel_then_retry_under_successor() {
     let r = once_counted(&amb.spend, retry_under, PRICE, &n, || eff_ok(CallCost::stated(u("0.004")))).await.unwrap();
     assert!(r.sent().is_ok());
     assert_eq!(n.load(Ordering::SeqCst), 1);
+    amb.fake.flush().await;
     // and a billed key replayed while the flag is true is still Billed, not Cancelled
     flag.store(true, Ordering::SeqCst);
     let sk = skipped(once_counted(&amb.spend, retry_under, PRICE, &n, || eff_ok(CallCost::free())).await.unwrap());

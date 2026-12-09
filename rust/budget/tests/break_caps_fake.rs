@@ -683,7 +683,8 @@ pub(crate) async fn s_crash_loop<L: Rig>(l: Arc<L>, rounds: usize) {
             let fut = m.allowance.with_work(&k, move |s| async move {
                 *st.lock().unwrap() = Some(s.clone());
                 en.notify_one();
-                blast(&s, 3, |_| (d(1), Out::Stated(d(1))), &r, 40).await
+                let _ = blast(&s, 3, |_| (d(1), Out::Stated(d(1))), &r, 40).await;
+                std::future::pending::<()>().await
             });
             tokio::select! {
                 _ = fut => panic!("the attempt should still be running"),
