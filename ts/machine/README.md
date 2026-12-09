@@ -37,7 +37,7 @@ Dependencies: `immer ^10.1.1`. Optional peer dependency: `react ^19.0.0` (only r
 | Entrypoint | Exports |
 |---|---|
 | `@fourthplaces/machine` | `createMachine`, `reducers`, `defaultDeps`, and types `BaseEvent`, `Stamped`, `Reducer`, `Recipe`, `MachineDeps`, `Deps`, `Dispatch`, `Engine`, `EngineCreator`, `Machine` |
-| `@fourthplaces/machine/react` | `MachineProvider`, `useSelector`, `useDispatch`, `shallowEqual` |
+| `@fourthplaces/machine/react` | `MachineProvider`, `useSelector`, `useDispatch`, `shallowEqual`, `createMachineHooks`, `useRecipe`, `useInlineMachine`, and type `InlineMachineOptions` |
 | `@fourthplaces/machine/testing` | `fakeDeps`, `reduceAll`, `runMachine` |
 
 ## Examples
@@ -118,15 +118,24 @@ const machine = createMachine({
 });
 ```
 
-### 3. React 19 bindings with shallow-compared derived selectors (`./react`)
+### 3. React 19 bindings: typed hooks and local widget machines (`./react`)
 
 ```tsx
-import { MachineProvider, useDispatch, useSelector } from "@fourthplaces/machine/react";
+import {
+  MachineProvider,
+  createMachineHooks,
+  useInlineMachine,
+  useRecipe,
+} from "@fourthplaces/machine/react";
+
+// Typed app-wide hooks (shallowEqual default comparator):
+const { useSelector: useAppSelector, useDispatch: useAppDispatch } =
+  createMachineHooks<State, Event>();
 
 function CounterView() {
-  const dispatch = useDispatch<Event>();
+  const dispatch = useAppDispatch();
   // Safe to return an object literal: `useSelector` caches via `shallowEqual` by default.
-  const { count, lastId } = useSelector((s: State) => ({
+  const { count, lastId } = useAppSelector((s) => ({
     count: s.count,
     lastId: s.lastId,
   }));
@@ -135,6 +144,32 @@ function CounterView() {
     <button onClick={() => dispatch({ type: "ui/incremented", by: 1 })}>
       Count: {count} (last event: {lastId ?? "none"})
     </button>
+  );
+}
+
+// Pure Immer-backed local widget reducer (zero effects, deep-frozen state, stamped events):
+function DraftForm() {
+  const [form, send] = useRecipe<{ text: string }, { type: "changed"; text: string }>(
+    (draft, ev) => {
+      if (ev.type === "changed") draft.text = ev.text;
+    },
+    { text: "" },
+  );
+  return <input value={form.text} onChange={(e) => send({ type: "changed", text: e.target.value })} />;
+}
+
+// Scoped local machine with engines + StrictMode-safe disposal:
+function SearchWidget() {
+  const [state, send, machine] = useInlineMachine({
+    recipe: countRecipe,
+    engines: [syncEngine],
+    initialState: { count: 0, lastId: null, lastAt: null },
+    deps: { saveTotal: async () => {} },
+  });
+  return (
+    <MachineProvider machine={machine}>
+      <button onClick={() => send({ type: "ui/incremented", by: 1 })}>{state.count}</button>
+    </MachineProvider>
   );
 }
 
