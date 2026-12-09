@@ -37,6 +37,7 @@ pub(super) async fn c92(fx: &Fixture) {
     after_reset_a_zero_prepaid_balance_does_not_refuse_a_set_aside(fx).await;
     daily_budget_period_ignores_zero_cap_and_missing_payer(fx).await;
     set_closed_work_hold_reduces_held_to_ceiling_and_frees_credit(fx).await;
+    post_reset_admission_and_negative_reset_headroom(fx).await;
 }
 
 /// One transfer in its own transaction, committed whatever the answer: a refusal wrote nothing, so committing it keeps nothing.
@@ -481,7 +482,10 @@ async fn after_reset_a_zero_prepaid_balance_does_not_refuse_a_set_aside(fx: &Fix
     // Advance the period; the payer is now on its daily cap, not its prepaid balance.
     let first_period = fx.pg().ledger.daily_budget_period(p).await.must().must_with("a limited payer has a period");
     let reset = fx.pg().ledger.reset_daily_budget(p, &first_period).await.must();
-    assert!(matches!(reset, BudgetReset::Reset { .. }), "first reset must succeed: {reset:?}");
+    assert!(
+        matches!(reset, BudgetReset::Reset { remaining: crate::reads::Remaining::Left(left), .. } if left == usd(1_000_000)),
+        "first reset must report exact remaining headroom: {reset:?}"
+    );
 
     // A stale token is refused; the caller must re-read before retrying.
     assert_eq!(fx.pg().ledger.reset_daily_budget(p, &first_period).await.must(), BudgetReset::PeriodChanged);
@@ -590,4 +594,61 @@ async fn a_read_is_the_statements_it_says_it_is(fx: &Fixture) {
     mark(fx, &log).await;
     fx.ledger.daily_totals(p, std::num::NonZeroU8::new(7).must()).await.must();
     assert_eq!(statements(fx, &log).await, 2, "daily_totals is the check and the days");
+}
+
+async fn post_reset_admission_and_negative_reset_headroom(fx: &Fixture) {
+    use crate::ledger::{Admin, Reads, Scope};
+    use crate::reads::Remaining;
+
+    let p = fx.capped_payer(DayCap::Limited(usd(1_000))).await;
+    let al = fx.allowance(p, &crate::fakes::test_allowance_key(), usd(2_000)).await.must();
+    let worker = super::work::Worker::on(&fx.pg().pool).await;
+    let work_key = crate::ids::WorkKey::from(uuid::Uuid::new_v4());
+    let work = al.work(&work_key, worker.authority()).await.must();
+
+    // Spend 400 (settled) and hold an open purchase of 300 in generation 0.
+    let spend = work.spend();
+    spend.pay(crate::usd::Price::new(usd(400)).must(), || async { Ok::<_, crate::cost::MeteredFailure<()>>(crate::cost::MeteredReply::new((), crate::cost::CallCost::stated(usd(400)))) }).await.must();
+    let _open = work.reserve_purchase(crate::ids::ReservationId::for_new_row(), crate::usd::Price::new(usd(300)).must()).await.must();
+
+    let today = Day::of(fx.clock.now());
+    let before = fx.pg().ledger.admission(Scope::PayerDay { payer: p.into(), day: today }).await.must();
+    assert_eq!((before.counted.at_most(), before.unconfirmed), (usd(700), usd(300)));
+
+    // Lower cap below carried open purchase (200 < 300), then reset the daily budget period.
+    fx.pg().ledger.set_day_cap(p.into(), DayCap::Limited(usd(200))).await.must();
+    let period = fx.pg().ledger.daily_budget_period(p).await.must().must_with("limited payer has a period");
+    let reset = fx.pg().ledger.reset_daily_budget(p, &period).await.must();
+    assert!(
+        matches!(reset, BudgetReset::Reset { remaining: Remaining::Over(over), .. } if over == usd(100)),
+        "carried 300 over 200 cap must report Remaining::Over(100), not clamped zero: {reset:?}"
+    );
+
+    // Post-reset: Reads::admission(PayerDay) excludes wiped gen-0 settled 400, retains carried 300.
+    let after = fx.pg().ledger.admission(Scope::PayerDay { payer: p.into(), day: today }).await.must();
+    assert_eq!(
+        (after.counted.at_most(), after.unconfirmed),
+        (usd(300), usd(300)),
+        "post-reset PayerDay admission must match day_verdict (active generation + carried purchases)"
+    );
+
+    // Dated read on an earlier day excludes future-day open purchases (`<`), while live `day_verdict`
+    // retains `<>` so a clock-skewed worker behind UTC midnight cannot bypass today's open purchase.
+    let yesterday = today.pred().must();
+    let past_adm = fx.pg().ledger.admission(Scope::PayerDay { payer: p.into(), day: yesterday }).await.must();
+    assert_eq!(
+        (past_adm.counted.at_most(), past_adm.unconfirmed),
+        (Usd::ZERO, Usd::ZERO),
+        "dated admission(yesterday) must not count today's open purchase"
+    );
+    let skewed_outcome: String = sqlx::query_scalar("SELECT (budget.day_verdict($1, $2, 1)).outcome")
+        .bind(p.uuid())
+        .bind(yesterday.date())
+        .fetch_one(&fx.pg().pool)
+        .await
+        .must();
+    assert_eq!(
+        skewed_outcome, "exhausted",
+        "live day_verdict must still count newer-day open purchases against clock-skewed workers"
+    );
 }

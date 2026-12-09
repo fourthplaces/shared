@@ -169,6 +169,7 @@ checks! {
     "C106", PgOnly("an upgrade of a database that already holds rows needs a database"), "step 0007 keeps every column of every row, invents no refusal, and its table takes only the root of named work" => migration::c106;
     "C107", Both, "a reserved purchase carries through midnight and settles its original bill once" => work::c107;
     "C108", Both, "a purchase can settle above its hold and records the excess once" => work::c108;
+    "C109", Both, "concurrent calls wait for in-flight sibling holds on the same route to settle instead of false OutOfMoney" => pay::c109;
 }
 
 /// Every check id, in run order.

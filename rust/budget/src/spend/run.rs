@@ -26,7 +26,7 @@ use crate::engine::{
 use crate::errors::{
     corrupt, Exhausted, LedgerFault, Limit, Misuse, PayError, StartFailed, Stopped, Table,
 };
-use crate::hub::{CapCount, Hub, InFlight};
+use crate::hub::{ActiveHold, CapCount, Hub, InFlight, WaitOutcome};
 use crate::ids::{PaidRef, ReservationId};
 use crate::reads::Charge;
 use crate::span::Span;
@@ -163,7 +163,13 @@ impl Spend {
     pub(super) fn switched(&self) -> (Spend, Cancel) {
         let off = Arc::new(AtomicBool::new(false));
         let cancel = CancelCheck::flagged(off.clone(), Some(self.cancel().clone()));
-        (self.derive(cancel, self.admit().clone()), Cancel { off })
+        (
+            self.derive(cancel, self.admit().clone()),
+            Cancel {
+                off,
+                hub: self.inner.hub.clone(),
+            },
+        )
     }
 
     /// The body of `Spend::with_room`.
@@ -304,6 +310,9 @@ struct CloseGuard {
     /// Set by the caller the instant it took the outcome: an abort between "taken" and "settled"
     /// must still settle Received.
     taken: Option<Arc<AtomicBool>>,
+    /// Released after `settle`/`void` finishes (or hands off to the outbox) so waiting siblings
+    /// wake with the newly freed headroom.
+    active_hold: Option<ActiveHold>,
     // Dropped after `Drop::drop` has counted the hand-off in the outbox.
     _inflight: InFlight,
 }
@@ -311,6 +320,7 @@ struct CloseGuard {
 impl CloseGuard {
     fn done(&mut self) {
         self.phase = Phase::Done;
+        self.active_hold.take();
     }
 
     fn void_item(&self) -> PendingClose {
@@ -414,6 +424,7 @@ where
         proof: NotSent::by_attempt(&attempt),
         phase: Phase::NotDispatched,
         taken: None,
+        active_hold: None,
         _inflight: inflight,
     };
     let reply = |outcome: Outcome<T, E>, tx: oneshot::Sender<Delivered<T, E>>| {
@@ -422,66 +433,105 @@ where
         sent_or_gone(tx.send(Delivered { outcome, ack }));
     };
 
-    // Step 1: reserve, never retried.
+    // Step 1: reserve. If refused solely because admitted sibling calls on this same route are
+    // temporarily holding the headroom, wait for a sibling settle/void and re-try admission.
     let t0 = guard.hub.clock().now();
-    let reserved = engine
-        .reserve(id, hold, &route, &attempt, weighed, authority.as_ref())
-        .await;
-    let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
-    tracing::Span::current().record("reserve_ms", reserve_ms);
-    let ticket = match reserved {
-        Ok(Reserve::Admitted(a)) => a.ticket,
-        Ok(Reserve::Replayed(rep)) => {
-            guard.done();
-            let outcome = match prior_of(id, &rep) {
-                Ok(prior) => Outcome::Skipped(Skipped {
-                    paid_ref: rep.paid_ref,
-                    prior,
-                }),
-                Err(ReserveError::Misuse(m)) => Outcome::Stopped(Stopped::Misuse(m)),
-                Err(ReserveError::Ledger(fault)) => Outcome::Stopped(Stopped::LedgerDown {
-                    fault,
-                    id: id.uuid(),
-                }),
-            };
-            return reply(outcome, tx);
-        }
-        Ok(Reserve::Exhausted(e)) => {
-            // Before the save: this call is known refused, so a task dropped during it has nothing to void.
-            guard.done();
-            let outcome = match keep_refusal(&*engine, route, authority.as_ref(), &day_refusal, e).await {
-                Ok(()) => Outcome::OutOfMoney(e),
-                Err(fault) => Outcome::Stopped(Stopped::LedgerDown {
-                    fault,
-                    id: id.uuid(),
-                }),
-            };
-            return reply(outcome, tx);
-        }
-        Ok(Reserve::Sealed(reason)) => {
-            guard.done();
-            return reply(Outcome::Stopped(Stopped::Sealed { reason }), tx);
-        }
-        Ok(Reserve::NoAuthority(failed)) => {
-            guard.done();
-            return reply(Outcome::Stopped(Stopped::Authority(failed)), tx);
-        }
-        Err(ReserveError::Misuse(m)) => {
-            guard.done();
-            return reply(Outcome::Stopped(Stopped::Misuse(m)), tx);
-        }
-        Err(ReserveError::Ledger(fault)) => {
-            // Its own lost reply may have committed a row: void exactly what this attempt wrote.
-            guard.void_now().await;
-            return reply(
-                Outcome::Stopped(Stopped::LedgerDown {
-                    fault,
-                    id: id.uuid(),
-                }),
-                tx,
-            );
+    let mut retried_stale = false;
+    let admitted = loop {
+        let release_before = guard.hub.release_seq();
+        let reserved = engine
+            .reserve(id, hold, &route, &attempt, weighed, authority.as_ref())
+            .await;
+        match reserved {
+            Ok(Reserve::Admitted(a)) => break a,
+            Ok(Reserve::Replayed(rep)) => {
+                let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                tracing::Span::current().record("reserve_ms", reserve_ms);
+                guard.done();
+                let outcome = match prior_of(id, &rep) {
+                    Ok(prior) => Outcome::Skipped(Skipped {
+                        paid_ref: rep.paid_ref,
+                        prior,
+                    }),
+                    Err(ReserveError::Misuse(m)) => Outcome::Stopped(Stopped::Misuse(m)),
+                    Err(ReserveError::Ledger(fault)) => Outcome::Stopped(Stopped::LedgerDown {
+                        fault,
+                        id: id.uuid(),
+                    }),
+                };
+                return reply(outcome, tx);
+            }
+            Ok(Reserve::Exhausted(e)) => {
+                match guard
+                    .hub
+                    .wait_for_room(route, release_before, e, weighed, &cancel, &mut retried_stale)
+                    .await
+                {
+                    WaitOutcome::Retry => continue,
+                    WaitOutcome::Cancelled => {
+                        let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                        tracing::Span::current().record("reserve_ms", reserve_ms);
+                        guard.done();
+                        return reply(Outcome::Stopped(Stopped::Cancelled), tx);
+                    }
+                    WaitOutcome::CancelPanicked(p) => {
+                        tracing::error!(panic = %panic_text(&p), "a CancelCheck panicked while waiting for room");
+                        guard.done();
+                        return reply(Outcome::Panicked(p), tx);
+                    }
+                    WaitOutcome::Exhausted => {
+                        let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                        tracing::Span::current().record("reserve_ms", reserve_ms);
+                        // Before the save: this call is known refused, so a task dropped during it has nothing to void.
+                        guard.done();
+                        let outcome = match keep_refusal(&*engine, route, authority.as_ref(), &day_refusal, e).await {
+                            Ok(()) => Outcome::OutOfMoney(e),
+                            Err(fault) => Outcome::Stopped(Stopped::LedgerDown {
+                                fault,
+                                id: id.uuid(),
+                            }),
+                        };
+                        return reply(outcome, tx);
+                    }
+                }
+            }
+            Ok(Reserve::Sealed(reason)) => {
+                let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                tracing::Span::current().record("reserve_ms", reserve_ms);
+                guard.done();
+                return reply(Outcome::Stopped(Stopped::Sealed { reason }), tx);
+            }
+            Ok(Reserve::NoAuthority(failed)) => {
+                let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                tracing::Span::current().record("reserve_ms", reserve_ms);
+                guard.done();
+                return reply(Outcome::Stopped(Stopped::Authority(failed)), tx);
+            }
+            Err(ReserveError::Misuse(m)) => {
+                let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                tracing::Span::current().record("reserve_ms", reserve_ms);
+                guard.done();
+                return reply(Outcome::Stopped(Stopped::Misuse(m)), tx);
+            }
+            Err(ReserveError::Ledger(fault)) => {
+                let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                tracing::Span::current().record("reserve_ms", reserve_ms);
+                // Its own lost reply may have committed a row: void exactly what this attempt wrote.
+                guard.void_now().await;
+                return reply(
+                    Outcome::Stopped(Stopped::LedgerDown {
+                        fault,
+                        id: id.uuid(),
+                    }),
+                    tx,
+                );
+            }
         }
     };
+    let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+    tracing::Span::current().record("reserve_ms", reserve_ms);
+    guard.active_hold = Some(guard.hub.track_active_hold(route, admitted.held));
+    let ticket = admitted.ticket;
     let paid_ref = ticket.paid_ref;
 
     // Step 2: the cancel poll, once, after admission.

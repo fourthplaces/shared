@@ -35,6 +35,7 @@ pub(super) const AGGREGATES: &str = "
     (count(*) FILTER (WHERE charge_kind = 'held'))::bigint AS held_calls,
     coalesce(sum(amount_micro_usd) FILTER (WHERE charge_kind = 'unknown'), 0)::text AS unknown_bound,
     (count(*) FILTER (WHERE charge_kind = 'unknown'))::bigint AS unknown_calls,
+    (count(*) FILTER (WHERE charge_kind = 'unknown' AND ended = 'lost'))::bigint AS unknown_lost_calls,
     coalesce(sum(amount_micro_usd) FILTER (WHERE charge_kind = 'stated' AND amount_micro_usd > 0), 0)::text AS stated,
     (count(*) FILTER (WHERE charge_kind = 'stated' AND amount_micro_usd > 0))::bigint AS stated_calls,
     coalesce(sum(amount_micro_usd) FILTER (WHERE charge_kind = 'unclaimed' AND amount_micro_usd > 0), 0)::text AS unclaimed,
@@ -65,6 +66,7 @@ pub(super) fn parts_of(row: &PgRow) -> Result<Buckets, LedgerFault> {
         free_calls: n("free_calls")?,
         unknown_bound: u("unknown_bound")?,
         unknown_calls: n("unknown_calls")?,
+        unknown_lost_calls: n("unknown_lost_calls")?,
         held: u("held")?,
         held_calls: n("held_calls")?,
         replayed: u("replayed")?,
@@ -461,8 +463,9 @@ impl Reader {
                 .await
                 .map_err(g)?,
             Counted::PayerDay(payer, day) => sqlx::query_as(
-                "SELECT coalesce(d.spent_micro_usd, 0)::text, coalesce(d.unconfirmed_micro_usd, 0)::text
-                   FROM budget.payer p LEFT JOIN budget.payer_day d ON d.payer = p.payer AND d.day = $2
+                "SELECT a.o_spent_micro_usd::text, a.o_unconfirmed_micro_usd::text
+                   FROM budget.payer p
+                   CROSS JOIN LATERAL budget.day_admission(p.payer, $2, false) a
                   WHERE p.payer = $1",
             )
             .bind(payer.uuid())
@@ -538,67 +541,91 @@ impl Reader {
         missing: ReadError,
     ) -> Result<Vec<Drift>, ReadError> {
         let mut conn = self.conn().await?;
-        self.require(&mut conn, of, missing).await?;
         let g = |e: sqlx::Error| read_fault(e, Table::Reservation);
+        // ONE statement per scope: existence check, stored counters, and recomputed sums must read
+        // the same Postgres MVCC snapshot so concurrent reservations/settles never report false drift.
         // Both sides are `numeric`, read as text: a counter and its recomputation may exceed one `Usd`.
         let (stored, recomputed, table): (Option<(String, String)>, (String, String), Table) =
             match of {
                 Counted::Allowance(a) => {
-                    let s = sqlx::query_as("SELECT spent_micro_usd::text, unconfirmed_micro_usd::text FROM budget.allowance WHERE allowance = $1")
+                    let row: Option<(String, String, String, String)> = sqlx::query_as(
+                        "SELECT a.spent_micro_usd::text, a.unconfirmed_micro_usd::text,
+                                r.counted, r.unconfirmed
+                           FROM budget.allowance a
+                           CROSS JOIN (
+                               SELECT coalesce(sum(counted_micro_usd), 0)::text AS counted,
+                                      coalesce(sum(unconfirmed_micro_usd), 0)::text AS unconfirmed
+                                 FROM budget.reservation_charge
+                                WHERE allowance = $1
+                           ) r
+                          WHERE a.allowance = $1",
+                    )
                     .bind(a.uuid())
-                    .fetch_one(&mut *conn)
+                    .fetch_optional(&mut *conn)
                     .await
                     .map_err(g)?;
-                    let r = sqlx::query_as(
-                    "SELECT coalesce(sum(counted_micro_usd),0)::text, coalesce(sum(unconfirmed_micro_usd),0)::text
-                       FROM budget.reservation_charge WHERE allowance = $1",
-                )
-                .bind(a.uuid())
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(g)?;
-                    (Some(s), r, Table::Allowance)
+                    let (s_spent, s_unconf, r_counted, r_unconf) = row.ok_or(missing)?;
+                    (Some((s_spent, s_unconf)), (r_counted, r_unconf), Table::Allowance)
                 }
                 Counted::Meter(m) => {
-                    let s = sqlx::query_as("SELECT spent_micro_usd::text, unconfirmed_micro_usd::text FROM budget.meter WHERE meter = $1")
+                    // A cap's counter covers every call through it or any cap below it.
+                    let row: Option<(String, String, String, String)> = sqlx::query_as(
+                        "SELECT m.spent_micro_usd::text, m.unconfirmed_micro_usd::text,
+                                r.counted, r.unconfirmed
+                           FROM budget.meter m
+                           CROSS JOIN (
+                               SELECT coalesce(sum(counted_micro_usd), 0)::text AS counted,
+                                      coalesce(sum(unconfirmed_micro_usd), 0)::text AS unconfirmed
+                                 FROM budget.reservation_charge
+                                WHERE meter IN (WITH RECURSIVE fam AS (
+                                          SELECT meter FROM budget.meter WHERE meter = $1
+                                          UNION ALL SELECT child.meter FROM budget.meter child JOIN fam f ON child.parent = f.meter)
+                                        SELECT meter FROM fam)
+                           ) r
+                          WHERE m.meter = $1",
+                    )
                     .bind(m.uuid())
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(g)?;
+                    let (s_spent, s_unconf, r_counted, r_unconf) = row.ok_or(missing)?;
+                    (Some((s_spent, s_unconf)), (r_counted, r_unconf), Table::Meter)
+                }
+                Counted::PayerDay(payer, day) => {
+                    let (declared, s_spent, s_unconf, r_counted, r_unconf): (
+                        bool,
+                        Option<String>,
+                        Option<String>,
+                        String,
+                        String,
+                    ) = sqlx::query_as(
+                        "SELECT p.payer IS NOT NULL,
+                                d.spent_micro_usd::text, d.unconfirmed_micro_usd::text,
+                                r.counted, r.unconfirmed
+                           FROM (SELECT $1::uuid AS payer, $2::date AS day) q
+                           LEFT JOIN budget.payer p ON p.payer = q.payer
+                           LEFT JOIN budget.payer_day d ON d.payer = q.payer AND d.day = q.day
+                           CROSS JOIN (
+                               SELECT coalesce(sum(counted_micro_usd), 0)::text AS counted,
+                                      coalesce(sum(unconfirmed_micro_usd), 0)::text AS unconfirmed
+                                 FROM budget.reservation_charge
+                                WHERE payer = $1 AND day = $2
+                           ) r",
+                    )
+                    .bind(payer.uuid())
+                    .bind(day.date())
                     .fetch_one(&mut *conn)
                     .await
                     .map_err(g)?;
-                    // A cap's counter covers every call through it or any cap below it.
-                    let r = sqlx::query_as(
-                    "SELECT coalesce(sum(counted_micro_usd),0)::text, coalesce(sum(unconfirmed_micro_usd),0)::text
-                       FROM budget.reservation_charge
-                      WHERE meter IN (WITH RECURSIVE fam AS (
-                                SELECT meter FROM budget.meter WHERE meter = $1
-                                UNION ALL SELECT m.meter FROM budget.meter m JOIN fam f ON m.parent = f.meter)
-                              SELECT meter FROM fam)",
-                )
-                .bind(m.uuid())
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(g)?;
-                    (Some(s), r, Table::Meter)
-                }
-                Counted::PayerDay(payer, day) => {
-                    let s: Option<(String, String)> = sqlx::query_as(
-                    "SELECT spent_micro_usd::text, unconfirmed_micro_usd::text FROM budget.payer_day WHERE payer = $1 AND day = $2",
-                )
-                .bind(payer.uuid())
-                .bind(day.date())
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(g)?;
-                    let r = sqlx::query_as(
-                    "SELECT coalesce(sum(counted_micro_usd),0)::text, coalesce(sum(unconfirmed_micro_usd),0)::text
-                       FROM budget.reservation_charge WHERE payer = $1 AND day = $2",
-                )
-                .bind(payer.uuid())
-                .bind(day.date())
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(g)?;
-                    (s, r, Table::PayerDay)
+                    if !declared {
+                        return Err(missing);
+                    }
+                    let stored = match (s_spent, s_unconf) {
+                        (Some(s), Some(u)) => Some((s, u)),
+                        (None, None) => None,
+                        _ => return Err(ReadError::Ledger(corrupt(Table::PayerDay))),
+                    };
+                    (stored, (r_counted, r_unconf), Table::PayerDay)
                 }
             };
         // A payer-day counter row is created by the payer's first reserve of that day, so a day

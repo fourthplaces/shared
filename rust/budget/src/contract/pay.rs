@@ -759,3 +759,172 @@ pub(super) async fn c46(fx: &Fixture) {
     fx.spend().pay(price(10), move || fut).await.must();
     assert_eq!(seen(&lazy_runs), 1);
 }
+
+pub(super) async fn c109(fx: &Fixture) {
+    use crate::ids::WorkKey;
+    use uuid::Uuid;
+
+    // (a) Concurrent holds larger than actual spend on a tight cap wait for siblings to settle
+    // instead of returning false OutOfMoney: 5 concurrent calls holding 25_000 uUSD each on a
+    // 60_000 uUSD cap, each settling for 2_000 uUSD, ALL succeed.
+    let payer = fx.capped_payer(DayCap::Unmetered).await;
+    let akey = crate::fakes::test_allowance_key();
+    let allowance = fx.allowance(payer, &akey, usd(60_000)).await.must();
+    let ran = count();
+    let report = allowance
+        .with_work(&WorkKey::from(Uuid::new_v4()), |spend| {
+            let ran = ran.clone();
+            async move {
+                let mut tasks = Vec::new();
+                for _ in 0..5 {
+                    let s = spend.clone();
+                    let ran = ran.clone();
+                    tasks.push(tokio::spawn(async move {
+                        s.pay(price(25_000), move || async move {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            ran.fetch_add(1, Ordering::SeqCst);
+                            Ok::<R, F>(R(CallCost::stated(usd(2_000))))
+                        })
+                        .await
+                    }));
+                }
+                let mut ok = 0usize;
+                for task in tasks {
+                    task.await.must().must();
+                    ok += 1;
+                }
+                ok
+            }
+        })
+        .await
+        .must();
+    assert_eq!(report.value, 5, "all 5 concurrent calls should succeed after sibling settles");
+    assert_eq!(seen(&ran), 5);
+    fx.flush().await;
+
+    // (b) High cap utilization on a $0.35-scale run: 20 concurrent calls holding 12_000 uUSD each
+    // settling for 1_500 uUSD each against a 35_000 uUSD cap -> reaches 30_000 / 35_000 (>85%)
+    // without stranding on temporary holds, then stops honestly once settled + asked > cap.
+    let akey_small = crate::fakes::test_allowance_key();
+    let small = fx.allowance(payer, &akey_small, usd(35_000)).await.must();
+    let small_report = small
+        .with_work(&WorkKey::from(Uuid::new_v4()), |spend| async move {
+            let mut tasks = Vec::new();
+            for _ in 0..20 {
+                let s = spend.clone();
+                tasks.push(tokio::spawn(async move {
+                    s.pay(price(12_000), || async {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok::<R, F>(R(CallCost::stated(usd(1_500))))
+                    })
+                    .await
+                }));
+            }
+            let mut succeeded = 0u64;
+            let mut refused = 0u64;
+            for task in tasks {
+                match task.await.must() {
+                    Ok(_) => succeeded += 1,
+                    Err(PayError::OutOfMoney(_)) => refused += 1,
+                    Err(other) => panic!("unexpected pay error: {other:?}"),
+                }
+            }
+            (succeeded, refused)
+        })
+        .await
+        .must();
+    let (succeeded, refused) = small_report.value;
+    // Cap 35_000, hold 12_000, cost 1_500: calls succeed while settled + 12_000 <= 35_000,
+    // i.e. settled <= 23_000 => 16 calls (settled 24_000), then 4 honest refusals.
+    assert_eq!(succeeded, 16, "expected 16 calls to fill cap up to 24_000+12_000 > 35_000");
+    assert_eq!(refused, 4);
+    fx.flush().await;
+
+    // (c) Closed Unknown hold filling the cap returns OutOfMoney immediately (active_holds == 0).
+    let akey_unk = crate::fakes::test_allowance_key();
+    let unk = fx.allowance(payer, &akey_unk, usd(10_000)).await.must();
+    let unk_report = unk
+        .with_work(&WorkKey::from(Uuid::new_v4()), |spend| async move {
+            let unknown_err = spend
+                .pay(price(8_000), || async { Err::<R, F>(F(FailCost::unknown())) })
+                .await
+                .must_err();
+            assert!(matches!(unknown_err, PayError::Call { .. }));
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                spend.pay(price(5_000), || async { Ok::<R, F>(R(CallCost::free())) }),
+            )
+            .await
+        })
+        .await
+        .must();
+    assert!(
+        matches!(unk_report.value, Ok(Err(PayError::OutOfMoney(_)))),
+        "closed Unknown hold must return OutOfMoney immediately without waiting: {:?}",
+        unk_report.value
+    );
+    fx.flush().await;
+
+    // (d) True exhaustion (settled + asked > cap) and cancellation while waiting both resolve
+    // immediately without waiting for a parked sibling hold to finish.
+    let akey_gate = crate::fakes::test_allowance_key();
+    let gated_al = fx.allowance(payer, &akey_gate, usd(60_000)).await.must();
+    let gate_report = gated_al
+        .with_work(&WorkKey::from(Uuid::new_v4()), |spend| async move {
+            // Spend 20_000 settled first (remaining headroom = 40_000).
+            spend
+                .pay(price(20_000), || async { Ok::<R, F>(R(CallCost::stated(usd(20_000)))) })
+                .await
+                .must();
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (s_started, s_release, s1) = (started.clone(), release.clone(), spend.clone());
+            let parked = tokio::spawn(async move {
+                s1.pay(price(35_000), move || async move {
+                    s_started.notify_one();
+                    s_release.notified().await;
+                    Ok::<R, F>(R(CallCost::stated(usd(1_000))))
+                })
+                .await
+            });
+            started.notified().await;
+
+            // Ask for 45_000: even if parked 35_000 settled for $0, 20_000 + 45_000 > 60_000 -> immediate OutOfMoney!
+            let impossible = tokio::time::timeout(
+                Duration::from_secs(2),
+                spend.pay(price(45_000), || async { Ok::<R, F>(R(CallCost::free())) }),
+            )
+            .await
+            .must();
+            assert!(matches!(impossible, Err(PayError::OutOfMoney(_))));
+
+            // Ask for 20_000 on a cancellable Spend: could fit once parked settles, so it waits,
+            // and Cancel::now() must wake it immediately with Stopped::Cancelled before release!
+            let (cancellable, cancel) = spend.cancellable();
+            let waiter = tokio::spawn(async move {
+                cancellable
+                    .pay(price(20_000), || async { Ok::<R, F>(R(CallCost::free())) })
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel.now();
+            let cancelled = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .must()
+                .must();
+            assert!(matches!(cancelled, Err(PayError::Stopped(Stopped::Cancelled))));
+
+            // Release the parked call so the cap closes cleanly.
+            release.notify_one();
+            parked.await.must().must();
+        })
+        .await
+        .must();
+    assert!(matches!(gate_report.cap_spent, crate::Spent::Sealed(_)));
+    fx.flush().await;
+    assert_eq!(
+        fx.hub.route_holds_len(),
+        0,
+        "route_holds must prune cleanly once all holds and waiters exit (no memory leak)"
+    );
+}

@@ -574,7 +574,7 @@ impl State {
         if let DayCap::Limited(cap) = payer.cap {
             let nothing_yet = DayCounters::default();
             let d = today.unwrap_or(&nothing_yet);
-            let carried = self.outstanding_purchases(owner.payer, day);
+            let carried = self.outstanding_purchases(owner.payer, day, true);
             if d.spent + carried + a > Count::from(cap.col()) {
                 return Ok(Fit::Exhausted(Exhausted {
                     day,
@@ -589,9 +589,13 @@ impl State {
         Ok(Fit::Room)
     }
 
-    fn outstanding_purchases(&self, payer: Uuid, day: Day) -> Count {
+    fn outstanding_purchases(&self, payer: Uuid, day: Day, include_future: bool) -> Count {
         self.rows.values()
-            .filter(|row| row.payer == payer && row.day != day && row.hold_kind == Some(HoldKind::Purchase))
+            .filter(|row| {
+                row.payer == payer
+                    && if include_future { row.day != day } else { row.day < day }
+                    && row.hold_kind == Some(HoldKind::Purchase)
+            })
             .map(|row| Count::from(row.unconfirmed().col())).sum()
     }
 

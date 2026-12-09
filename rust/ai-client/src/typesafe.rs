@@ -4,7 +4,7 @@
 //! fallback answers; something WE own being wrong means another model would not fix it, so the call ends.
 
 use async_trait::async_trait;
-use budget::{FailCost, Usd};
+use budget::FailCost;
 use reqwest::header::HeaderValue;
 use serde_json::{json, Map, Value};
 
@@ -176,7 +176,7 @@ fn read_reply(bytes: &[u8]) -> Result<JevReply, Fault> {
     };
     let served_as = root.get("model").and_then(Value::as_str).map(str::to_owned);
     let pick = root.get("answers").and_then(|a| a.get(QUESTION)).and_then(read_pick);
-    Ok(JevReply { served_as, pick, cost: stated_cost(root.get("usage")) })
+    Ok(JevReply { served_as, pick, cost: listed_cost(root.get("usage")) })
 }
 
 fn read_pick(answer: &Value) -> Option<RawPick> {
@@ -189,15 +189,15 @@ fn read_pick(answer: &Value) -> Option<RawPick> {
     Some(RawPick { choice, probabilities, confidence })
 }
 
-/// Jev states no dollar figure, only usage, so the bill is our rate times its input tokens (R99 (5)). Missing or
-/// zero usage is `unknown`, never zero.
-fn stated_cost(usage: Option<&Value>) -> Bill {
+/// Jev states no dollar figure, only usage, so the bill is our rate table times its input tokens
+/// (booked as `Bill::listed` so `budget` marks `listed = true`). Missing or zero usage is `unknown`, never zero.
+fn listed_cost(usage: Option<&Value>) -> Bill {
     let Billing::Metered(rates) = JEV_1_13.billing() else {
         return Bill::unknown();
     };
     let tokens = usage.and_then(|u| u.get("input_tokens")).and_then(Value::as_u64);
     match tokens.map(|t| micro(t, rates.in_per_mtok())) {
-        Some(Ok(usd)) if usd != Usd::ZERO => Bill::stated(usd),
+        Some(Ok(usd)) => Bill::listed(usd),
         _ => Bill::unknown(),
     }
 }
@@ -215,4 +215,22 @@ fn read_failure(code: u16, bytes: &[u8]) -> Fault {
         Err(_) => None,
     };
     Fault::Status { code, error_type }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use budget::{CallCost, Price, Usd};
+    use serde_json::json;
+
+    #[test]
+    fn jev_rate_table_cost_is_booked_as_listed_not_provider_stated() {
+        let usage = json!({ "input_tokens": 1_000_000 });
+        let bill = listed_cost(Some(&usage));
+        let Ok(expected_usd) = Usd::from_micro_usd(42_000) else { panic!("valid usd") };
+        let Ok(expected_price) = Price::new(expected_usd) else { panic!("valid price") };
+        assert_eq!(bill.call(), CallCost::at_price(expected_price));
+        assert_ne!(bill.call(), CallCost::stated(expected_usd));
+        assert_eq!(listed_cost(None).call(), CallCost::unknown());
+    }
 }

@@ -30,6 +30,7 @@ mod errors;
 mod hub;
 mod ids;
 mod reads;
+#[cfg(any(feature = "pg", feature = "fakes"))]
 mod span;
 mod spend;
 mod usd;
@@ -83,8 +84,6 @@ pub mod ledger {
         SetAside, Balance, Bill, BudgetReset, CreditTransfer, DailyTotal, Activity, BillOptions, Billing, Line,
         LineState, ActivityPage, ActivityOptions, ActivityCursor, ToppedUp, TopUp, TopUpKind,
         TransferDirection, TransferReceipt, TransferRefusal,
-        WalletCoverage, WalletCounter, WalletDrift, WalletNow, WalletState, Wallets,
+        WalletCoverage, WalletNow, WalletState, Wallets,
     };
-    // The app's telemetry matches every span name budget emits (a rename breaks dashboards).
-    pub use crate::span::Span;
 }

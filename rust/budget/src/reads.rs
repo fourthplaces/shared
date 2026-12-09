@@ -143,6 +143,10 @@ pub struct Parts {
     pub free_calls: u64,
     pub unknown_bound: Usd,
     pub unknown_calls: u64,
+    /// Overlay count of `unknown_calls` whose `ended = 'lost'` (abandoned/swept while in-flight,
+    /// so a late settlement may still arrive). The other `unknown_calls` already returned
+    /// (`ended IN ('ok', 'err')`) and dropped their ticket.
+    pub unknown_lost_calls: u64,
     pub held: Usd,
     pub held_calls: u64,
     pub replayed: Usd,
@@ -164,6 +168,7 @@ impl Parts {
         free_calls: 0,
         unknown_bound: Usd::ZERO,
         unknown_calls: 0,
+        unknown_lost_calls: 0,
         held: Usd::ZERO,
         held_calls: 0,
         replayed: Usd::ZERO,

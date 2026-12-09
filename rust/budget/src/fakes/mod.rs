@@ -37,9 +37,9 @@ use crate::spend::{Admit, Spend};
 use crate::usd::{Hold, HoldKind, Price, Usd};
 use crate::util::lock;
 #[cfg(feature = "contract-suite")]
-use crate::wallet::SetAside;
+use crate::wallet::{SetAside, WalletDrift};
 use crate::wallet::{
-    DailyTotal, BillOptions, Billing, ActivityPage, ActivityOptions, LineState, ToppedUp, TopUp, WalletDrift,
+    DailyTotal, BillOptions, Billing, ActivityPage, ActivityOptions, LineState, ToppedUp, TopUp,
     WalletNow, Wallets,
 };
 
@@ -996,7 +996,11 @@ impl Wallets for FakeLedger {
             |st| st.daily_totals(p, last_days, now)
         )
     }
+}
 
+#[cfg(feature = "contract-suite")]
+#[async_trait]
+impl crate::wallet::AuditWallet for FakeLedger {
     async fn audit_wallet(&self, p: Payer) -> Result<Vec<WalletDrift>, ReadError> {
         scripted!(
             self,

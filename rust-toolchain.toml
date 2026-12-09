@@ -1,0 +1,5 @@
+# Pin the toolchain so every checkout and CI run formats, lints, and runs trybuild UI walls identically.
+# rust-src makes compile-fail diagnostics consistent across local and CI builds.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy", "rust-src"]

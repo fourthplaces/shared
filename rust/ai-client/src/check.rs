@@ -117,7 +117,7 @@ pub(crate) enum State {
     Measured(&'static Record),
     /// Jev is asked first; any valid pick is the final answer regardless of probability. The fallback is asked
     /// at most once only when Jev is unavailable. No measurement and no cut; if Jev refuses the check itself
-    /// (`sent && !shut`, e.g. 400/422), the check latches off Jev for this process.
+    /// (`sent && !shut`, e.g. 400/422), the check enters a bounded half-open cooldown off Jev before probing again.
     JevFirst,
 }
 

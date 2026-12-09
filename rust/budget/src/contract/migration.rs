@@ -216,6 +216,7 @@ async fn a_database_with_money_in_it_takes_the_next_step_and_keeps_every_row(fx:
             "0012_purchase_overruns",
             "0013_credit_transfer",
             "0014_closed_work_hold",
+            "0015_day_admission_and_reset_remaining",
         ]
     );
     let after = snapshot(&pool).await;
@@ -366,6 +367,7 @@ async fn a_database_that_is_behind_is_refused_at_open_by_the_step_it_lacks(fx: &
             "0012_purchase_overruns",
             "0013_credit_transfer",
             "0014_closed_work_hold",
+            "0015_day_admission_and_reset_remaining",
         ]
     );
     assert!(crate::pg::migrate(&pool).await.must().is_empty());
@@ -388,7 +390,7 @@ async fn a_database_that_is_behind_is_refused_at_open_by_the_step_it_lacks(fx: &
     assert_eq!(refused, OpenError::MigrationMissing { name: "0004_wallet" });
     assert_eq!(
         crate::pg::migrate(&pool).await.must(),
-        vec!["0004_wallet", "0005_day_cap_is_hard", "0006_named_work", "0007_day_refusal", "0008_budget_period", "0009_soft_allocation", "0010_actual_cost_lines", "0011_reserved_purchases", "0012_purchase_overruns", "0013_credit_transfer", "0014_closed_work_hold"]
+        vec!["0004_wallet", "0005_day_cap_is_hard", "0006_named_work", "0007_day_refusal", "0008_budget_period", "0009_soft_allocation", "0010_actual_cost_lines", "0011_reserved_purchases", "0012_purchase_overruns", "0013_credit_transfer", "0014_closed_work_hold", "0015_day_admission_and_reset_remaining"]
     );
     assert!(crate::pg::migrate(&pool).await.must().is_empty());
     let (wallets, lines): (i64, i64) = sqlx::query_as(
@@ -480,7 +482,7 @@ pub(super) async fn c99(fx: &Fixture) {
     let before = snapshot(&pool).await;
     assert_eq!(
         crate::pg::migrate(&pool).await.must(),
-        vec!["0006_named_work", "0007_day_refusal", "0008_budget_period", "0009_soft_allocation", "0010_actual_cost_lines", "0011_reserved_purchases", "0012_purchase_overruns", "0013_credit_transfer", "0014_closed_work_hold"]
+        vec!["0006_named_work", "0007_day_refusal", "0008_budget_period", "0009_soft_allocation", "0010_actual_cost_lines", "0011_reserved_purchases", "0012_purchase_overruns", "0013_credit_transfer", "0014_closed_work_hold", "0015_day_admission_and_reset_remaining"]
     );
     let after = snapshot(&pool).await;
     assert_eq!(after, before, "the step moved a row or a counter");
@@ -651,7 +653,7 @@ pub(super) async fn c106(fx: &Fixture) {
         let held = format!("{table}: ");
         assert!(before.iter().any(|row| row.starts_with(&held)), "real rows of {table}: {before:#?}");
     }
-    assert_eq!(crate::pg::migrate(&pool).await.must(), vec!["0007_day_refusal", "0008_budget_period", "0009_soft_allocation", "0010_actual_cost_lines", "0011_reserved_purchases", "0012_purchase_overruns", "0013_credit_transfer", "0014_closed_work_hold"]);
+    assert_eq!(crate::pg::migrate(&pool).await.must(), vec!["0007_day_refusal", "0008_budget_period", "0009_soft_allocation", "0010_actual_cost_lines", "0011_reserved_purchases", "0012_purchase_overruns", "0013_credit_transfer", "0014_closed_work_hold", "0015_day_admission_and_reset_remaining"]);
     assert_eq!(snapshot_no_generation(&pool).await, before, "the step moved a row or a column");
     // Step 0009 adds is_soft = false to every pre-existing allowance; none become soft.
     let soft_allowances: i64 = sqlx::query_scalar("SELECT count(*) FROM budget.allowance WHERE is_soft")

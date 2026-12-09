@@ -29,6 +29,9 @@ impl State {
                 Some(StoredCharge::Unknown) => {
                     add(&mut p.unknown_bound, r.held)?;
                     p.unknown_calls += 1;
+                    if r.ended == Some(StoredEnded::Lost) {
+                        p.unknown_lost_calls += 1;
+                    }
                 }
                 Some(c @ (StoredCharge::Stated | StoredCharge::Unclaimed)) => {
                     let charged = r.charged_or_corrupt()?;
@@ -145,7 +148,8 @@ impl State {
                     .payer_days
                     .get(&(payer.uuid(), day))
                     .map_or_else(DayCounters::default, Clone::clone);
-                (d.spent, d.unconfirmed, Table::PayerDay)
+                let carried = self.outstanding_purchases(payer.uuid(), day, false);
+                (d.spent + carried, d.unconfirmed + carried, Table::PayerDay)
             }
         };
         Ok(Admission {
@@ -189,7 +193,7 @@ impl State {
         Ok(Today {
             day,
             buckets,
-            counted_this_period: usd_in(Count::from(buckets.counted().col()) + self.outstanding_purchases(p.uuid(), day), Table::PayerDay)?,
+            counted_this_period: usd_in(Count::from(buckets.counted().col()) + self.outstanding_purchases(p.uuid(), day, true), Table::PayerDay)?,
             cap: row.cap,
             resets_at: next_utc_reset(now),
             overrun_meters: u64::try_from(overrun_meters).unwrap_or(u64::MAX),

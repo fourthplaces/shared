@@ -4,14 +4,18 @@
 //! The outbox runs on an OS thread and a current-thread runtime THE HUB owns, so it outlives
 //! whatever runtime built the ledger or runs a call (DETAIL, Engine; C41, C51).
 
+use std::any::Any;
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, Notify};
 
-use crate::config::{Backoff, Clock, Pending};
-use crate::engine::{Engine, PendingClose, SettleError};
+use crate::config::{Backoff, CancelCheck, Clock, Pending};
+use crate::engine::{Engine, PendingClose, Route, SettleError, Weighed};
+use crate::errors::{Exhausted, Limit};
 use crate::usd::Usd;
 
 /// Counters every `flush` reads. `in_flight` is read BEFORE the outbox counters because a task
@@ -128,6 +132,97 @@ enum Envelope {
     Kill,
 }
 
+struct RouteHoldState {
+    active_micro_usd: u64,
+    release_seq: u64,
+    waiters: usize,
+    notify: Arc<Notify>,
+}
+
+/// RAII token for an admitted in-flight hold on one `Route`. Only minted AFTER `Reserve::Admitted`
+/// and dropped AFTER `settle` or `void` finishes (or hands off to the outbox), so waiting siblings
+/// never count themselves and wake as soon as headroom is released.
+pub(crate) struct ActiveHold {
+    hub: Arc<Hub>,
+    route: Route,
+    held_micro_usd: u64,
+}
+
+impl Drop for ActiveHold {
+    fn drop(&mut self) {
+        let notify = {
+            let mut map = crate::util::lock(&self.hub.route_holds);
+            let next_seq = self.hub.release_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let Some(state) = map.get_mut(&self.route) else {
+                return;
+            };
+            state.active_micro_usd = state.active_micro_usd.saturating_sub(self.held_micro_usd);
+            state.release_seq = next_seq;
+            let notify = Arc::clone(&state.notify);
+            if state.active_micro_usd == 0 && state.waiters == 0 {
+                map.remove(&self.route);
+            }
+            notify
+        };
+        notify.notify_waiters();
+    }
+}
+
+/// Keeps `RouteHoldState::waiters` exact even on early return or task abort, and prunes the map
+/// entry once both active holds and waiters reach zero so `route_holds` never leaks.
+struct WaiterGuard<'a> {
+    hub: &'a Hub,
+    route: Route,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = crate::util::lock(&self.hub.route_holds);
+        if let Some(state) = map.get_mut(&self.route) {
+            state.waiters = state.waiters.saturating_sub(1);
+            if state.active_micro_usd == 0 && state.waiters == 0 {
+                map.remove(&self.route);
+            }
+        }
+    }
+}
+
+pub(crate) enum WaitOutcome {
+    Retry,
+    Exhausted,
+    Cancelled,
+    CancelPanicked(Box<dyn Any + Send>),
+}
+
+fn effective_cap_micro(exhausted: Exhausted, weighed: Weighed) -> u128 {
+    let cap = u128::from(exhausted.cap.micro_usd());
+    if exhausted.limit == Limit::Allowance {
+        cap + u128::from(weighed.past().map_or(0, Usd::micro_usd))
+    } else {
+        cap
+    }
+}
+
+fn could_fit_without_unconfirmed(exhausted: Exhausted, weighed: Weighed) -> bool {
+    if exhausted.limit == Limit::Overrun {
+        return false;
+    }
+    let settled = u128::from(exhausted.settled.micro_usd());
+    let asked = u128::from(exhausted.asked.micro_usd());
+    settled + asked <= effective_cap_micro(exhausted, weighed)
+}
+
+fn could_fit_after_settle(exhausted: Exhausted, weighed: Weighed, active_micro_usd: u64) -> bool {
+    if exhausted.limit == Limit::Overrun || active_micro_usd == 0 {
+        return false;
+    }
+    let settled = u128::from(exhausted.settled.micro_usd());
+    let unconfirmed = u128::from(exhausted.unconfirmed.micro_usd());
+    let irreducible = unconfirmed.saturating_sub(u128::from(active_micro_usd));
+    let asked = u128::from(exhausted.asked.micro_usd());
+    settled + irreducible + asked <= effective_cap_micro(exhausted, weighed)
+}
+
 pub(crate) struct Hub {
     shared: Arc<Shared>,
     tx: mpsc::UnboundedSender<Envelope>,
@@ -137,6 +232,11 @@ pub(crate) struct Hub {
     /// of one ledger holds the hub, and the app states the number once, for the whole ledger.
     overshoot: Usd,
     clock: Clock,
+    route_holds: Mutex<HashMap<Route, RouteHoldState>>,
+    /// Monotonic counter incremented ONLY when an `ActiveHold` is released. Read lock-free before
+    /// `engine.reserve` so a sibling that settles and prunes its map entry during the RPC is still
+    /// detected (zero ABA, zero fast-path lock).
+    release_seq: AtomicU64,
     #[cfg(feature = "fakes")]
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Test hook (C62): parks ONE task at the first await after its call completed.
@@ -167,6 +267,8 @@ impl Hub {
             seal_wait,
             overshoot,
             clock,
+            route_holds: Mutex::new(HashMap::new()),
+            release_seq: AtomicU64::new(0),
             #[cfg(feature = "fakes")]
             thread: std::sync::Mutex::new(Some(handle)),
             #[cfg(feature = "fakes")]
@@ -188,6 +290,129 @@ impl Hub {
     /// second source of time.
     pub(crate) fn clock(&self) -> &Clock {
         &self.clock
+    }
+
+    /// Monotonic release counter captured lock-free BEFORE `engine.reserve`, so a sibling that
+    /// settles (even if it prunes the map entry) while the reserve RPC is in flight is observed.
+    pub(crate) fn release_seq(&self) -> u64 {
+        self.release_seq.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "contract-suite")]
+    pub(crate) fn route_holds_len(&self) -> usize {
+        crate::util::lock(&self.route_holds).len()
+    }
+
+    /// Records an admitted hold on `route`. Released on drop (after settle/void completes or hands
+    /// off to the outbox), waking any siblings waiting for headroom on this route. Does NOT bump
+    /// `release_seq`: only releasing a hold frees room.
+    pub(crate) fn track_active_hold(self: &Arc<Self>, route: Route, held: Usd) -> ActiveHold {
+        let held_micro_usd = held.micro_usd();
+        {
+            let mut map = crate::util::lock(&self.route_holds);
+            let entry = map.entry(route).or_insert_with(|| RouteHoldState {
+                active_micro_usd: 0,
+                release_seq: 0,
+                waiters: 0,
+                notify: Arc::new(Notify::new()),
+            });
+            entry.active_micro_usd = entry.active_micro_usd.saturating_add(held_micro_usd);
+        }
+        ActiveHold {
+            hub: Arc::clone(self),
+            route,
+            held_micro_usd,
+        }
+    }
+
+    /// Wakes every task waiting for temporary in-flight holds to settle (called on cancel/drop so
+    /// a cancelled Spend never waits for a slow sibling call).
+    pub(crate) fn wake_all_route_waiters(&self) {
+        let notifies: Vec<Arc<Notify>> = crate::util::lock(&self.route_holds)
+            .values()
+            .map(|s| Arc::clone(&s.notify))
+            .collect();
+        for notify in notifies {
+            notify.notify_waiters();
+        }
+    }
+
+    /// After `Reserve::Exhausted(e)`, decides whether admitted sibling calls on the same `route`
+    /// could free enough room when they settle. Returns `Exhausted` immediately when no active
+    /// holds on this route can cover the gap (including closed `Unknown` holds, overruns, or true
+    /// exhaustion); otherwise waits for the next settle/void/cancel without polling or timers.
+    pub(crate) async fn wait_for_room(
+        &self,
+        route: Route,
+        release_before: u64,
+        exhausted: Exhausted,
+        weighed: Weighed,
+        cancel: &CancelCheck,
+        retried_stale: &mut bool,
+    ) -> WaitOutcome {
+        let (notify, _guard) = {
+            let mut map = crate::util::lock(&self.route_holds);
+            match map.get_mut(&route) {
+                Some(state) => {
+                    if state.release_seq > release_before {
+                        return if could_fit_without_unconfirmed(exhausted, weighed) {
+                            WaitOutcome::Retry
+                        } else {
+                            WaitOutcome::Exhausted
+                        };
+                    }
+                    if could_fit_after_settle(exhausted, weighed, state.active_micro_usd) {
+                        state.waiters += 1;
+                        (Arc::clone(&state.notify), WaiterGuard { hub: self, route })
+                    } else if state.active_micro_usd == 0
+                        && exhausted.unconfirmed > Usd::ZERO
+                        && !*retried_stale
+                        && self.release_seq() != release_before
+                        && could_fit_without_unconfirmed(exhausted, weighed)
+                    {
+                        *retried_stale = true;
+                        return WaitOutcome::Retry;
+                    } else {
+                        return WaitOutcome::Exhausted;
+                    }
+                }
+                None => {
+                    // Entry may have been pruned after the last active hold settled during our
+                    // reserve RPC: allow at most one stale retry if any release occurred.
+                    if exhausted.unconfirmed > Usd::ZERO
+                        && !*retried_stale
+                        && self.release_seq() != release_before
+                        && could_fit_without_unconfirmed(exhausted, weighed)
+                    {
+                        *retried_stale = true;
+                        return WaitOutcome::Retry;
+                    }
+                    return WaitOutcome::Exhausted;
+                }
+            }
+        };
+
+        let mut notified = Box::pin(notify.notified());
+        notified.as_mut().enable();
+        match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
+            Ok(true) => return WaitOutcome::Cancelled,
+            Ok(false) => {}
+            Err(p) => return WaitOutcome::CancelPanicked(p),
+        }
+        {
+            let map = crate::util::lock(&self.route_holds);
+            match map.get(&route) {
+                Some(state) if state.release_seq > release_before => return WaitOutcome::Retry,
+                Some(state) if could_fit_after_settle(exhausted, weighed, state.active_micro_usd) => {}
+                _ => return WaitOutcome::Retry,
+            }
+        }
+        notified.await;
+        match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
+            Ok(true) => WaitOutcome::Cancelled,
+            Ok(false) => WaitOutcome::Retry,
+            Err(p) => WaitOutcome::CancelPanicked(p),
+        }
     }
 
     /// Hands an item to the outbox, counting it BEFORE the caller releases its in-flight token.

@@ -37,9 +37,17 @@ pub struct Spend {
 
 /// The switch of one `Spend::cancellable`. It has no constructor: a switch that belonged to no
 /// Spend would be a way to say "stop" that stops nothing.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Cancel {
     off: Arc<AtomicBool>,
+    #[cfg(any(feature = "pg", feature = "fakes"))]
+    hub: Arc<Hub>,
+}
+
+impl fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cancel").field("off", &self.off).finish()
+    }
 }
 
 impl Cancel {
@@ -49,6 +57,8 @@ impl Cancel {
     /// never waits.
     pub fn now(&self) {
         self.off.store(true, Ordering::SeqCst);
+        #[cfg(any(feature = "pg", feature = "fakes"))]
+        self.hub.wake_all_route_waiters();
     }
 }
 

@@ -105,12 +105,18 @@ impl State {
                     .filter(|m| self.meters.contains_key(m))
                     .flat_map(|m| self.family(m))
                     .collect();
+                let close_sealed_immediately = older_than.is_zero();
                 for r in self.rows.values() {
-                    if r.charge.is_none()
-                        && r.created_at <= cutoff
-                        && r.meter.is_some_and(|x| fam.contains(&x))
-                    {
-                        candidates.push((r.created_at, r.id));
+                    if let Some(m) = r.meter {
+                        if r.charge.is_none() && fam.contains(&m) {
+                            let is_sealed = self
+                                .meters
+                                .get(&m)
+                                .is_some_and(|meter| matches!(meter.state, MeterState::Sealed(_)));
+                            if r.created_at <= cutoff || (close_sealed_immediately && is_sealed) {
+                                candidates.push((r.created_at, r.id));
+                            }
+                        }
                     }
                 }
             }

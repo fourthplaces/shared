@@ -11,10 +11,47 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct Cursor(pub String);
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot<S> {
     pub cursor: Cursor,
     pub value: S,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// Value returned by a bounded LiveView reader alongside whether more rows existed beyond the cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bounded<S> {
+    pub value: S,
+    pub truncated: bool,
+}
+
+impl<S> Bounded<S> {
+    pub fn complete(value: S) -> Self {
+        Self {
+            value,
+            truncated: false,
+        }
+    }
+}
+
+impl<T> Bounded<Vec<T>> {
+    /// Truncates a `LIMIT N + 1` query result to at most `limit` items and sets `truncated`
+    /// iff more than `limit` rows were fetched.
+    pub fn from_limit(mut items: Vec<T>, limit: usize) -> Self {
+        let truncated = items.len() > limit;
+        if truncated {
+            items.truncate(limit);
+        }
+        Self {
+            value: items,
+            truncated,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,11 +60,15 @@ pub enum Frame<S, P = Never> {
     Replace {
         cursor: Cursor,
         value: S,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
     },
     Patch {
         base: Cursor,
         cursor: Cursor,
         patch: P,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
     },
     Unchanged {
         cursor: Cursor,
@@ -66,11 +107,20 @@ pub fn reduce_frame<S, P>(
 ) -> Applied<S> {
     use Applied::*;
     match frame {
-        Frame::Replace { value, cursor } => Ready(Snapshot { value, cursor }),
+        Frame::Replace {
+            value,
+            cursor,
+            truncated,
+        } => Ready(Snapshot {
+            value,
+            cursor,
+            truncated,
+        }),
         Frame::Unchanged { cursor } => current.map_or(Reset, |s| {
             Ready(Snapshot {
                 cursor,
                 value: s.value,
+                truncated: s.truncated,
             })
         }),
         Frame::Revoke => Revoked,
@@ -78,11 +128,16 @@ pub fn reduce_frame<S, P>(
             cursor,
             base,
             patch,
+            truncated,
         } => match current {
             Some(s) if s.cursor == cursor => Ready(s),
-            Some(s) if s.cursor == base => {
-                apply(&s.value, &patch).map_or(Reset, |value| Ready(Snapshot { cursor, value }))
-            }
+            Some(s) if s.cursor == base => apply(&s.value, &patch).map_or(Reset, |value| {
+                Ready(Snapshot {
+                    cursor,
+                    value,
+                    truncated,
+                })
+            }),
             _ => Reset,
         },
     }
