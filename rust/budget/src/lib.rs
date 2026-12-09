@@ -50,7 +50,7 @@ pub use cost::{
     NotActedOn, Once, Prior, Repeatable, ReplyKind, Skipped, Undecided,
 };
 pub use errors::{
-    AuthorityFailed, Exhausted, LedgerFault, Limit, Misuse, NestError, PayError, Sqlstate,
+    AuthorityFailed, Exhausted, Halt, LedgerFault, Limit, Misuse, NestError, PayError, Sqlstate,
     StartFailed, Stopped,
 };
 pub use ids::{BadValue, Day, PaidRef, ReservationId, SealReason};

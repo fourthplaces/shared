@@ -159,6 +159,35 @@ impl Exhausted {
     pub fn resets_at(self) -> chrono::DateTime<chrono::Utc> {
         self.day.date().and_time(chrono::NaiveTime::MIN).and_utc() + chrono::Duration::days(1)
     }
+
+    /// Returns the stricter exhaustion when merging concurrent calls (earlier wins ties).
+    /// Matches admission order (`Overrun > Meter > Allowance > PayerDay`), so waiting for UTC
+    /// midnight never masks an exhausted allowance, meter, or overrun cap.
+    #[must_use]
+    pub fn more_severe(self, other: Exhausted) -> Exhausted {
+        if self.severity() >= other.severity() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Folds `incoming` into `slot`, keeping the stricter exhaustion (earlier wins ties).
+    pub fn merge_into(slot: &mut Option<Exhausted>, incoming: Exhausted) {
+        *slot = Some(match slot.take() {
+            Some(prev) => prev.more_severe(incoming),
+            None => incoming,
+        });
+    }
+
+    fn severity(self) -> u8 {
+        match self.limit {
+            Limit::Overrun => 3,
+            Limit::Meter => 2,
+            Limit::Allowance => 1,
+            Limit::PayerDay => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
@@ -226,6 +255,81 @@ impl Stopped {
             | Stopped::TaskLost { .. }
             | Stopped::Authority(_) => false,
         }
+    }
+
+    /// Returns the higher-severity stop when merging concurrent calls (earlier wins ties).
+    ///
+    /// Order derived from `budget`'s contract:
+    /// 1. `TaskLost`               — call may have dispatched and moved money (carries reservation `id`)
+    /// 2. `LedgerDown`             — reserve may have committed (carries reservation `id`)
+    /// 3. `Misuse`                 — permanent caller bug
+    /// 4. `Authority(Lost)`        — permanent worker fence loss
+    /// 5. `Authority(CheckFailed)` — transient authority check failure
+    /// 6. `Sealed`                 — scope closed
+    /// 7. `Cancelled`              — cancelled before dispatch
+    #[must_use]
+    pub fn more_severe(self, other: Stopped) -> Stopped {
+        if self.severity() >= other.severity() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Folds `incoming` into `slot`, keeping the higher-severity stop (earlier wins ties).
+    pub fn merge_into(slot: &mut Option<Stopped>, incoming: Stopped) {
+        *slot = Some(match slot.take() {
+            Some(prev) => prev.more_severe(incoming),
+            None => incoming,
+        });
+    }
+
+    /// Returns the highest-severity stop in `stops` (earlier wins ties), or `None` if empty.
+    pub fn most_severe(stops: impl IntoIterator<Item = Stopped>) -> Option<Stopped> {
+        stops.into_iter().reduce(Stopped::more_severe)
+    }
+
+    fn severity(&self) -> u8 {
+        match self {
+            Stopped::TaskLost { .. } => 6,
+            Stopped::LedgerDown { .. } => 5,
+            Stopped::Misuse(_) => 4,
+            Stopped::Authority(AuthorityFailed::Lost) => 3,
+            Stopped::Authority(AuthorityFailed::CheckFailed { .. }) => 2,
+            Stopped::Sealed { .. } => 1,
+            Stopped::Cancelled => 0,
+        }
+    }
+}
+
+/// One budget-level halt merged across concurrent calls: `Stopped` always outranks `OutOfMoney`,
+/// and stricter `Stopped` / `Exhausted` variants always win regardless of task completion order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[must_use]
+pub enum Halt {
+    Stopped(Stopped),
+    OutOfMoney(Exhausted),
+}
+
+impl Halt {
+    pub fn more_severe(self, other: Halt) -> Halt {
+        match (self, other) {
+            (Halt::Stopped(a), Halt::Stopped(b)) => Halt::Stopped(a.more_severe(b)),
+            (Halt::Stopped(a), Halt::OutOfMoney(_)) => Halt::Stopped(a),
+            (Halt::OutOfMoney(_), Halt::Stopped(b)) => Halt::Stopped(b),
+            (Halt::OutOfMoney(a), Halt::OutOfMoney(b)) => Halt::OutOfMoney(a.more_severe(b)),
+        }
+    }
+
+    pub fn merge_into(slot: &mut Option<Halt>, incoming: Halt) {
+        *slot = Some(match slot.take() {
+            Some(prev) => prev.more_severe(incoming),
+            None => incoming,
+        });
+    }
+
+    pub fn most_severe(halts: impl IntoIterator<Item = Halt>) -> Option<Halt> {
+        halts.into_iter().reduce(Halt::more_severe)
     }
 }
 
