@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS durable_delivery (
 );
 CREATE INDEX IF NOT EXISTS durable_delivery_queue
     ON durable_delivery(queue_order) WHERE state = 'ready';
+CREATE INDEX IF NOT EXISTS durable_delivery_queue_order_all
+    ON durable_delivery(queue_order);
 CREATE INDEX IF NOT EXISTS durable_delivery_expiry
     ON durable_delivery(lease_until_ms) WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS durable_event_deployment ON durable_event(deployment);
@@ -104,35 +106,40 @@ pub fn sqlite_store_from_connection(conn: Connection, clock: Clock) -> Result<St
     migrate_sqlite(&conn)?;
     Ok(Store {
         inner: StoreInner::Sqlite(Arc::new(Sqlite {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             clock,
         })),
     })
 }
 
 pub(crate) struct Sqlite {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     clock: Clock,
 }
 
 impl Sqlite {
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>, Error> {
-        self.conn
-            .lock()
-            .map_err(|error| Error::Invariant(format!("sqlite store lock poisoned: {error}")))
-    }
-
     fn now_ms(&self) -> i64 {
         self.clock.now().timestamp_millis()
     }
 
-    fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>, i64) -> Result<T, Error>) -> Result<T, Error> {
-        let mut conn = self.lock()?;
+    async fn with_tx<T, F>(&self, f: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64) -> Result<T, Error> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
         let now_ms = self.now_ms();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&tx, now_ms)?;
-        tx.commit()?;
-        Ok(out)
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|error| Error::Invariant(format!("sqlite store lock poisoned: {error}")))?;
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx, now_ms)?;
+            tx.commit()?;
+            Ok(out)
+        })
+        .await
+        .map_err(|error| Error::Storage(format!("sqlite blocking task failed: {error}")))?
     }
 }
 
@@ -443,8 +450,10 @@ fn add_event(
 #[async_trait]
 impl Backend for Sqlite {
     async fn register(&self, build: &str, routes: &[Route]) -> Result<(), Error> {
-        let encoded = serde_json::to_string(routes)?;
-        self.with_tx(|tx, _| {
+        let build = build.to_string();
+        let routes = routes.to_vec();
+        let encoded = serde_json::to_string(&routes)?;
+        self.with_tx(move |tx, _| {
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT routes FROM durable_deployment WHERE id = ?1",
@@ -467,6 +476,7 @@ impl Backend for Sqlite {
             }
             Ok(())
         })
+        .await
     }
 
     async fn admit(
@@ -476,7 +486,9 @@ impl Backend for Sqlite {
         event: &str,
         payload: Value,
     ) -> Result<Receipt, Error> {
-        self.with_tx(|tx, _| {
+        let build = build.to_string();
+        let event = event.to_string();
+        self.with_tx(move |tx, _| {
             let existing: Option<(String, String, String)> = tx
                 .query_row(
                     "SELECT event, event_name, payload FROM durable_root WHERE key = ?1",
@@ -508,13 +520,15 @@ impl Backend for Sqlite {
                 "INSERT INTO durable_root(key, event, event_name, payload) VALUES (?1, ?2, ?3, ?4)",
                 params![key.to_string(), event_id.to_string(), event, payload_str],
             )?;
-            add_event(tx, build, key, event_id, event, &payload, None)?;
+            add_event(tx, &build, key, event_id, &event, &payload, None)?;
             Ok(receipt(key, event_id))
         })
+        .await
     }
 
     async fn claim(&self, build: &str) -> Result<Option<Claim>, Error> {
-        self.with_tx(|tx, now_ms| {
+        let build = build.to_string();
+        self.with_tx(move |tx, now_ms| {
             // 1. Reclaim expired leases for this deployment.
             let expired: Vec<(String, String, i64, i64, Option<String>)> = {
                 let mut stmt = tx.prepare(
@@ -655,11 +669,13 @@ impl Backend for Sqlite {
                 prerequisite,
             }))
         })
+        .await
     }
 
     async fn renew(&self, claim: &Claim) -> Result<(), Error> {
-        self.with_tx(|tx, now_ms| {
-            current(tx, claim, true, now_ms)?;
+        let claim = claim.clone();
+        self.with_tx(move |tx, now_ms| {
+            current(tx, &claim, true, now_ms)?;
             let until_ms = now_ms
                 .checked_add(LEASE_SECONDS.saturating_mul(1_000))
                 .ok_or_else(|| invariant("lease timestamp overflow"))?;
@@ -669,11 +685,13 @@ impl Backend for Sqlite {
             )?;
             Ok(())
         })
+        .await
     }
 
     async fn read(&self, claim: &Claim, position: u64) -> Result<Option<Entry>, Error> {
-        self.with_tx(|tx, now_ms| {
-            let d = current(tx, claim, false, now_ms)?;
+        let claim = claim.clone();
+        self.with_tx(move |tx, now_ms| {
+            let d = current(tx, &claim, false, now_ms)?;
             if position > d.journal_length {
                 return Err(Error::ReplayMismatch);
             }
@@ -689,12 +707,14 @@ impl Backend for Sqlite {
                 None => Ok(None),
             }
         })
+        .await
     }
 
     async fn save(&self, claim: &Claim, position: u64, value: Value) -> Result<(), Error> {
+        let claim = claim.clone();
         let entry_str = serde_json::to_string(&Entry::Returned(value))?;
-        self.with_tx(|tx, now_ms| {
-            let d = current(tx, claim, false, now_ms)?;
+        self.with_tx(move |tx, now_ms| {
+            let d = current(tx, &claim, false, now_ms)?;
             if position != d.journal_length {
                 return Err(Error::ReplayMismatch);
             }
@@ -708,6 +728,7 @@ impl Backend for Sqlite {
             )?;
             Ok(())
         })
+        .await
     }
 
     async fn emit(
@@ -717,8 +738,10 @@ impl Backend for Sqlite {
         event: &str,
         payload: Value,
     ) -> Result<Receipt, Error> {
-        self.with_tx(|tx, now_ms| {
-            let d = current(tx, claim, false, now_ms)?;
+        let claim = claim.clone();
+        let event = event.to_string();
+        self.with_tx(move |tx, now_ms| {
+            let d = current(tx, &claim, false, now_ms)?;
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT value FROM durable_journal WHERE delivery = ?1 AND position = ?2",
@@ -775,21 +798,24 @@ impl Backend for Sqlite {
                 &build,
                 root_key,
                 child_id,
-                event,
+                &event,
                 &payload,
                 Some(claim.delivery),
             )?;
             Ok(receipt(root_key, child_id))
         })
+        .await
     }
 
     async fn poison(&self, claim: &Claim, failure: &Failure) -> Result<(), Error> {
-        self.with_tx(|tx, now_ms| {
-            let d = current(tx, claim, true, now_ms)?;
+        let claim = claim.clone();
+        let failure = failure.clone();
+        self.with_tx(move |tx, now_ms| {
+            let d = current(tx, &claim, true, now_ms)?;
             let effective = match d.failure {
                 Some(existing) => existing,
                 None => {
-                    let raw = serde_json::to_string(failure)?;
+                    let raw = serde_json::to_string(&failure)?;
                     tx.execute(
                         "UPDATE durable_delivery SET failure = ?2 WHERE id = ?1",
                         params![claim.delivery.to_string(), raw],
@@ -804,6 +830,7 @@ impl Backend for Sqlite {
             )?;
             Ok(())
         })
+        .await
     }
 
     async fn finish(
@@ -812,8 +839,9 @@ impl Backend for Sqlite {
         result: Result<(), Failure>,
         position: u64,
     ) -> Result<(), Error> {
-        self.with_tx(|tx, now_ms| {
-            let d = current(tx, claim, true, now_ms)?;
+        let claim = claim.clone();
+        self.with_tx(move |tx, now_ms| {
+            let d = current(tx, &claim, true, now_ms)?;
             let result = if let Some(failure) = d.failure {
                 Err(failure)
             } else if result.is_ok() && position != d.journal_length {
@@ -857,10 +885,11 @@ impl Backend for Sqlite {
             }
             Ok(())
         })
+        .await
     }
 
     async fn status(&self, key: Key) -> Result<Status, Error> {
-        self.with_tx(|tx, _| {
+        self.with_tx(move |tx, _| {
             let row: Option<(i64, i64)> = tx
                 .query_row(
                     "SELECT e.settled, e.failed
@@ -880,11 +909,12 @@ impl Backend for Sqlite {
                 Status::Running
             })
         })
+        .await
     }
 
     async fn history(&self, key: Key, after: u64, limit: u32) -> Result<HistoryPage, Error> {
         check_page(limit)?;
-        self.with_tx(|tx, _| {
+        self.with_tx(move |tx, _| {
             let exists: Option<String> = tx
                 .query_row(
                     "SELECT key FROM durable_root WHERE key = ?1",
@@ -938,6 +968,7 @@ impl Backend for Sqlite {
             };
             Ok(HistoryPage { attempts, next })
         })
+        .await
     }
 }
 
@@ -1236,6 +1267,25 @@ mod tests {
         );
         let hist2 = store2.backend().history(key, 0, 10).await?;
         assert!(hist2.attempts.len() >= 3);
+        Ok(())
+    }
+
+    #[test]
+    fn next_queue_order_uses_covering_index_for_o1_max_lookup() -> Result<(), Error> {
+        let conn = Connection::open_in_memory()?;
+        migrate_sqlite(&conn)?;
+        let mut stmt = conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(queue_order), 0) FROM durable_delivery",
+        )?;
+        let plans: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            plans
+                .iter()
+                .any(|line| line.contains("durable_delivery_queue_order_all")),
+            "expected O(1) covering index lookup on durable_delivery_queue_order_all, got plan: {plans:?}"
+        );
         Ok(())
     }
 }
