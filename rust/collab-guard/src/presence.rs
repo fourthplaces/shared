@@ -35,6 +35,25 @@ pub const DEFAULT_SUSPEND_GRACE_MS: u64 = 15_000;
 /// Default size of the non-colliding participant color palette.
 pub const DEFAULT_PALETTE_SIZE: u8 = 8;
 
+/// Canonical calm muted editorial participant palette shared across Rust, TypeScript
+/// (`@fourthplaces/surface-port`), and Swift (`SurfacePort.swift`) so every person's badge and
+/// cursor color matches identically across Mothership, Dotwork, and future Fourthplaces apps.
+pub const DEFAULT_PARTICIPANT_PALETTE: [&str; 8] = [
+    "#5B84A6", // muted slate blue
+    "#C67D3B", // warm ochre
+    "#3F8B6D", // calm sage
+    "#7E6B9B", // muted plum
+    "#B8863B", // soft amber
+    "#4B8D8B", // muted teal
+    "#B46552", // soft terracotta
+    "#5E6E9E", // dusty indigo
+];
+
+/// Returns the deterministic hex color for `slot` wrapping cleanly over [`DEFAULT_PARTICIPANT_PALETTE`].
+pub fn palette_color_for_slot(slot: u8) -> &'static str {
+    DEFAULT_PARTICIPANT_PALETTE[usize::from(slot) % DEFAULT_PARTICIPANT_PALETTE.len()]
+}
+
 /// Default cap on concurrent sessions per principal (prevents runaway reconnect leaks).
 pub const DEFAULT_MAX_SESSIONS_PER_PRINCIPAL: usize = 8;
 

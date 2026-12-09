@@ -30,10 +30,10 @@ pub use guard::{GuardError, GuardMode, LocalhostGuard};
 pub use identity::{Principal, PrincipalBadge, RevocationSignal, RevocationSwitch, VerifiedGrant};
 pub use lease::{FieldLease, FieldPath, LeaseConflict, LeaseError, LeaseTable};
 pub use presence::{
-    PresenceConfig, PresenceEntry, PresenceError, PresenceStatus, PresenceSweepDiff,
-    PresenceSwitchboard, SurfacePing, DEFAULT_AWAY_AFTER_MS, DEFAULT_MAX_SESSIONS_PER_PRINCIPAL,
-    DEFAULT_PALETTE_SIZE, DEFAULT_SURFACE_PING_TTL_MS, DEFAULT_SUSPEND_GRACE_MS,
-    MAX_SURFACE_PING_TTL_MS,
+    palette_color_for_slot, PresenceConfig, PresenceEntry, PresenceError, PresenceStatus,
+    PresenceSweepDiff, PresenceSwitchboard, SurfacePing, DEFAULT_AWAY_AFTER_MS,
+    DEFAULT_MAX_SESSIONS_PER_PRINCIPAL, DEFAULT_PALETTE_SIZE, DEFAULT_PARTICIPANT_PALETTE,
+    DEFAULT_SURFACE_PING_TTL_MS, DEFAULT_SUSPEND_GRACE_MS, MAX_SURFACE_PING_TTL_MS,
 };
 pub use proxy_identity::{
     canonicalize_principal_id, derive_scoped_proxy_secret, hmac_sha256_hex, is_local_owner_id,

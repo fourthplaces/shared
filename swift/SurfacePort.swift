@@ -9,6 +9,24 @@ import Foundation
 public enum SurfacePortConstants {
     public static let version: UInt8 = 1
     public static let channel = "fourthplaces:surface-port"
+
+    /// Canonical calm muted editorial participant palette (wire-identical to Rust & TS).
+    public static let participantPalette: [String] = [
+        "#5B84A6", // muted slate blue
+        "#C67D3B", // warm ochre
+        "#3F8B6D", // calm sage
+        "#7E6B9B", // muted plum
+        "#B8863B", // soft amber
+        "#4B8D8B", // muted teal
+        "#B46552", // soft terracotta
+        "#5E6E9E", // dusty indigo
+    ]
+
+    public static func paletteColor(forSlot slot: Int) -> String {
+        let len = participantPalette.count
+        let idx = ((slot % len) + len) % len
+        return participantPalette[idx]
+    }
 }
 
 public enum PrincipalKind: String, Codable, Equatable, Sendable {
