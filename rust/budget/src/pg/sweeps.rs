@@ -40,29 +40,40 @@ async fn close_rows(
     conn: &mut PgConnection,
     closing: Closing<'_>,
     cutoff: DateTime<Utc>,
+    close_sealed_immediately: bool,
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<(u64, Usd), LedgerFault> {
     // A recursive CTE named `fam`: the listed meters and every meter below them. Ambient has no
     // family; its `$4` is bound only so both shapes take the same four parameters.
+    // When `older_than == 0` (`close_sealed_immediately`), a sealed meter can never accept new
+    // holds, so ignore `created_at <= $1` on sealed meters to prevent 1ms cross-host NTP skew from
+    // stranding open holds after `seal_swept` / `finish`.
     let (cte, pred, listed) = match closing {
         Closing::Ambient => (
-            "WITH fam AS (SELECT NULL::uuid AS meter WHERE $4::uuid[] IS NULL)",
-            "meter IS NULL",
+            "WITH fam AS (SELECT NULL::uuid AS meter, ''::text AS state WHERE $4::uuid[] IS NULL)",
+            "meter IS NULL AND created_at <= $1",
             &[][..],
         ),
-        Closing::Families(ids) => (
-            "WITH RECURSIVE fam AS (
-                 SELECT meter FROM budget.meter WHERE meter = ANY($4)
-                 UNION ALL SELECT m.meter FROM budget.meter m JOIN fam f ON m.parent = f.meter)",
-            "meter IN (SELECT meter FROM fam)",
-            ids,
-        ),
+        Closing::Families(ids) => {
+            let pred = if close_sealed_immediately {
+                "meter IN (SELECT meter FROM fam) AND (created_at <= $1 OR meter IN (SELECT meter FROM fam WHERE state = 'sealed'))"
+            } else {
+                "meter IN (SELECT meter FROM fam) AND created_at <= $1"
+            };
+            (
+                "WITH RECURSIVE fam AS (
+                     SELECT meter, state FROM budget.meter WHERE meter = ANY($4)
+                     UNION ALL SELECT m.meter, m.state FROM budget.meter m JOIN fam f ON m.parent = f.meter)",
+                pred,
+                ids,
+            )
+        }
     };
     let sql = format!(
         "{cte}, picked AS (
              SELECT id FROM budget.reservation
-              WHERE charge IS NULL AND created_at <= $1 AND {pred}
+              WHERE charge IS NULL AND {pred}
               ORDER BY created_at, id LIMIT $2
                 FOR NO KEY UPDATE),
          closed AS (
@@ -280,15 +291,26 @@ impl PgLedger {
         };
         let want = i64::from(limit.get());
         let mut conn = self.core.acquire().await?;
+        let close_sealed_immediately = older_than.is_zero();
         let (closed, held) = match t {
-            Abandon::Ambient => close_rows(&mut conn, Closing::Ambient, cut, now, want).await?,
+            Abandon::Ambient => {
+                close_rows(&mut conn, Closing::Ambient, cut, false, now, want).await?
+            }
             // An unknown cap closes nothing: its family is empty.
             Abandon::Caps(caps) => {
                 let ids: Vec<Uuid> = caps.iter().map(|k| k.meter().uuid()).collect();
                 if ids.is_empty() {
                     (0, Usd::ZERO)
                 } else {
-                    close_rows(&mut conn, Closing::Families(&ids), cut, now, want).await?
+                    close_rows(
+                        &mut conn,
+                        Closing::Families(&ids),
+                        cut,
+                        close_sealed_immediately,
+                        now,
+                        want,
+                    )
+                    .await?
                 }
             }
         };

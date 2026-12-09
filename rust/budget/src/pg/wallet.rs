@@ -15,15 +15,20 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::errors::{corrupt, LedgerFault, ReadError, Table, WalletError};
-use crate::ids::{AllowanceId, AnyPayer, Cap, Day, IdemKey, LineId, Noun, Payer, Reference, UnitId};
+#[cfg(feature = "contract-suite")]
+use crate::ids::Noun;
+use crate::ids::{AllowanceId, AnyPayer, Cap, Day, IdemKey, LineId, Payer, Reference, UnitId};
 use crate::reads::{Applied, Ceiling, Counted};
 use crate::span::Span;
 use crate::usd::Usd;
+#[cfg(feature = "contract-suite")]
 use crate::wallet::{
-    BudgetReset, CreditTransfer, SetAside, Bill, DailyTotal, Activity, BillOptions, Billing, Line, LineState,
-    ActivityPage, ActivityOptions, ActivityCursor, ToppedUp, TopUp, TopUpKind, TransferDirection,
-    TransferReceipt, TransferRefusal, WalletCoverage, WalletCounter, WalletCounters, WalletDrift,
-    WalletNow, WalletState, Wallets,
+    CreditTransfer, TransferReceipt, TransferRefusal, WalletCounter, WalletDrift,
+};
+use crate::wallet::{
+    Activity, ActivityCursor, ActivityOptions, ActivityPage, Bill, BillOptions, Billing,
+    BudgetReset, DailyTotal, Line, LineState, SetAside, TopUp, TopUpKind, ToppedUp,
+    TransferDirection, WalletCounters, WalletCoverage, WalletNow, WalletState, Wallets,
 };
 
 use super::amount::{count_of_numeric, usd_of_numeric};
@@ -111,24 +116,6 @@ impl PgLedger {
         sqlx::query("INSERT INTO budget.wallet(payer) VALUES($1) ON CONFLICT(payer) DO NOTHING")
             .bind(payer).execute(&mut **tx).await.map_err(wallet_fault)?;
         Ok(())
-    }
-
-    /// Reads the payer's wallet and holds its row lock until the caller's transaction ends, the lock `set_aside_in`, `top_up` and `bill`
-    /// wait on. For a caller that must decide on what the wallet holds and have it stay so until it commits. `None` when the payer has
-    /// no wallet, which holds nothing.
-    pub async fn lock_wallet_in(tx: &mut PgConnection, p: Payer) -> Result<Option<WalletNow>, ReadError> {
-        let row = sqlx::query(
-            "SELECT topped_up::text AS topped_up, transferred_in::text AS transferred_in, billed::text AS billed, transferred_out::text AS transferred_out, held::text AS held
-               FROM budget.wallet WHERE payer = $1 FOR UPDATE",
-        )
-            .bind(p)
-            .fetch_optional(tx)
-            .await
-            .map_err(read_fault(Table::Wallet))?;
-        match row {
-            None => Ok(None),
-            Some(row) => now_in_row(&row).map_err(ReadError::Ledger),
-        }
     }
 
     /// Sets the lines aside in the caller's transaction under the wallet's row lock, so the set-aside and the work it pays for are one
@@ -407,7 +394,8 @@ impl PgLedger {
     /// caller closing the source in the same transaction are what stop the portal from transferring twice. Budget itself does not: if the
     /// caller later refills the source, another transfer is permitted. The caller's own rows (who owns the wallets, whether either is
     /// still in use) are the caller's to lock before this call; Budget knows nothing of them.
-    pub async fn transfer_credit_in(
+    #[cfg(feature = "contract-suite")]
+    pub(crate) async fn transfer_credit_in(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         from: &impl Noun,
@@ -784,6 +772,7 @@ impl PgLedger {
             .collect()
     }
 
+    #[cfg(feature = "contract-suite")]
     async fn audit_wallet_in(&self, p: Payer) -> Result<Vec<WalletDrift>, ReadError> {
         let t0 = self.core.clock.now();
         let mut conn = self.core.acquire().await?;
@@ -885,7 +874,7 @@ impl PgLedger {
             let mut conn = self.core.acquire().await?;
             let now = self.core.clock.now();
             let (outcome, o_period, o_cap): (ResetOutcome, Option<String>, i64) = sqlx::query_as(
-                "SELECT o_outcome, o_period, o_cap FROM budget.reset_budget_period($1, $2, $3)",
+                "SELECT o_outcome, o_period, o_cap FROM budget.reset_budget_period_signed($1, $2, $3)",
             )
             .bind(p)
             .bind(expected_period)
@@ -897,9 +886,18 @@ impl PgLedger {
             match outcome {
                 ResetOutcome::Reset => {
                     let period = o_period.ok_or(WalletError::Ledger(corrupt(Table::PayerDay)))?;
-                    // Reset preserves the room occupied by outstanding purchases.
-                    let remaining = Usd::from_col(o_cap)
-                        .ok_or(WalletError::Ledger(corrupt(Table::PayerDay)))?;
+                    // Signed remaining headroom: negative when carried outstanding purchases exceed day_cap.
+                    let remaining = if o_cap >= 0 {
+                        let left = Usd::from_col(o_cap)
+                            .ok_or(WalletError::Ledger(corrupt(Table::PayerDay)))?;
+                        crate::reads::Remaining::Left(left)
+                    } else {
+                        let over = o_cap
+                            .checked_neg()
+                            .and_then(Usd::from_col)
+                            .ok_or(WalletError::Ledger(corrupt(Table::PayerDay)))?;
+                        crate::reads::Remaining::Over(over)
+                    };
                     Ok(BudgetReset::Reset { period, remaining })
                 }
                 ResetOutcome::PeriodChanged => Ok(BudgetReset::PeriodChanged),
@@ -1063,7 +1061,11 @@ impl Wallets for PgLedger {
         let span = tracing::info_span!(Span::DailyTotals.name(), exec_ms = tracing::field::Empty);
         self.daily_totals_in(p, last_days).instrument(span).await
     }
+}
 
+#[cfg(feature = "contract-suite")]
+#[async_trait]
+impl crate::wallet::AuditWallet for PgLedger {
     async fn audit_wallet(&self, p: Payer) -> Result<Vec<WalletDrift>, ReadError> {
         let span = tracing::info_span!(Span::AuditWallet.name(), exec_ms = tracing::field::Empty);
         self.audit_wallet_in(p).instrument(span).await

@@ -27,7 +27,7 @@ use crate::reads::{
 };
 use crate::spend::{Admit, Spend};
 use crate::usd::Usd;
-use crate::wallet::{SetAside, Line, WalletCoverage, Wallets};
+use crate::wallet::{AuditWallet, SetAside, Line, WalletCoverage, Wallets};
 
 use super::kit::{nz, within, Must, MustErr};
 
@@ -142,10 +142,10 @@ impl SetsAside for FakeLedger {
 
 /// What the suite holds a ledger as: every app-side trait, and the reads by id.
 pub(super) trait FullLedger:
-    Admin + Sweeps + Reads + DayReads + ReplayLedger + ReadsById + Wallets + SetsAside
+    Admin + Sweeps + Reads + DayReads + ReplayLedger + ReadsById + Wallets + AuditWallet + SetsAside
 {
 }
-impl<T: Admin + Sweeps + Reads + DayReads + ReplayLedger + ReadsById + Wallets + SetsAside> FullLedger for T {}
+impl<T: Admin + Sweeps + Reads + DayReads + ReplayLedger + ReadsById + Wallets + AuditWallet + SetsAside> FullLedger for T {}
 
 type Laws =
     Box<dyn for<'a> Fn(&'a Fixture) -> Pin<Box<dyn Future<Output = ()> + 'a>> + Send + Sync>;

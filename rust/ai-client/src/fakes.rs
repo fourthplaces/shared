@@ -380,7 +380,7 @@ fn bill() -> Bill {
 /// would artificially overrun a tight nested cap.
 fn jev_bill() -> Bill {
     match Usd::from_micro_usd(1) {
-        Ok(usd) => Bill::stated(usd),
+        Ok(usd) => Bill::listed(usd),
         Err(_) => Bill::unknown(),
     }
 }

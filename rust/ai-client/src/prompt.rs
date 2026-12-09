@@ -5,6 +5,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::answer::Reason;
 use crate::digest::Digester;
 use crate::json;
 use crate::layout::{self, PROMPT_LAYOUT_VERSION};
@@ -84,6 +85,13 @@ impl<I, O> Prompt<I, O> {
     /// Like other execution bounds this does not change the wording digest. With chat, both limits apply.
     pub const fn with_request_byte_limit(self, bytes: NonZeroUsize) -> Self {
         Prompt { request_byte_limit: Some(bytes), ..self }
+    }
+
+    /// Internal upper bound on additional encoded bytes a repair ask may add on top of its
+    /// model's first ask (undecodable assistant reply + repair framing + error text), keeping
+    /// `reservation_for` a sound upper bound without leaking repair-framing details to callers.
+    pub(crate) const fn repair_headroom(&self) -> usize {
+        (self.max_tokens as usize).saturating_mul(8).saturating_add(2_048)
     }
 
     pub(crate) fn request_byte_limit(&self) -> Option<NonZeroUsize> {
@@ -176,6 +184,8 @@ pub enum QuoteRefused {
     Overflow,
     /// The request could not be serialized or encoded.
     CannotEncode,
+    /// The input exceeds the prompt's input ceiling or `request_byte_limit`.
+    InputTooBig,
 }
 
 impl std::fmt::Display for QuoteRefused {
@@ -185,6 +195,7 @@ impl std::fmt::Display for QuoteRefused {
             Self::Unpriced { model } => write!(f, "{model} has no token price"),
             Self::Overflow => f.write_str("the prompt reservation exceeds money representation"),
             Self::CannotEncode => f.write_str("the request could not be encoded"),
+            Self::InputTooBig => f.write_str("the input exceeds the prompt's size limit"),
         }
     }
 }
@@ -223,6 +234,61 @@ impl<I: Serialize + JsonSchema, O: JsonSchema> Prompt<I, O> {
 }
 
 impl<I: Asked, O: JsonSchema> Prompt<I, O> {
+    /// Upper bound on native Budget reservations for one `AiClient::json` call with `input`:
+    /// exact encoded first ask plus the bounded repair ask (`first_bytes + repair_headroom()`,
+    /// clamped by `request_byte_limit` and each model's context window), rounded per ask and
+    /// summed across every listed model. Includes the native declared page-token allowance for
+    /// a `Picture` input. Works with or without `request_byte_limit`.
+    ///
+    /// Returns `Err(QuoteRefused::InputTooBig)` if the laid-out input exceeds `largest_input()`
+    /// or any listed model's encoded first ask exceeds `request_byte_limit`.
+    pub fn reservation_for(&self, input: &I) -> Result<Usd, QuoteRefused> {
+        let laid = input.lay_out().map_err(|reason| match reason {
+            Reason::InputTooBig => QuoteRefused::InputTooBig,
+            _ => QuoteRefused::CannotEncode,
+        })?;
+        if laid.user.len() > self.largest_input() {
+            return Err(QuoteRefused::InputTooBig);
+        }
+        let per_model = json::first_requests_for_laid(self, &laid)
+            .map_err(|_encode_err| QuoteRefused::CannotEncode)?;
+        let pic_data_len = laid.picture.as_ref().map_or(0, |p| crate::money::bytes(p.data_url_len()));
+        let page_tokens = if laid.picture.is_some() { crate::money::PICTURE_HOLD_TOKENS } else { 0 };
+        let headroom = self.repair_headroom();
+
+        let mut total = Usd::ZERO;
+        for (model, first_len) in per_model {
+            if self.request_byte_limit.is_some_and(|limit| first_len > limit.get()) {
+                return Err(QuoteRefused::InputTooBig);
+            }
+            let rates = model.rates().ok_or(QuoteRefused::Unpriced { model })?;
+            let mut repair_len = first_len.saturating_add(headroom);
+            if let Some(limit) = self.request_byte_limit {
+                repair_len = repair_len.min(limit.get());
+            }
+            if let Context::Tokens(window) = model.context() {
+                repair_len = repair_len.min(usize::try_from(window).unwrap_or(usize::MAX));
+            }
+            let first_in = crate::money::bytes(first_len)
+                .saturating_sub(pic_data_len)
+                .checked_add(page_tokens)
+                .ok_or(QuoteRefused::Overflow)?;
+            let repair_in = crate::money::bytes(repair_len)
+                .saturating_sub(pic_data_len)
+                .checked_add(page_tokens)
+                .ok_or(QuoteRefused::Overflow)?;
+            let first_hold = crate::money::reservation_for(rates, first_in, u64::from(self.max_tokens))
+                .map_err(|_overflow| QuoteRefused::Overflow)?;
+            let repair_hold = crate::money::reservation_for(rates, repair_in, u64::from(self.max_tokens))
+                .map_err(|_overflow| QuoteRefused::Overflow)?;
+            total = total
+                .checked_add(first_hold)
+                .and_then(|sum| sum.checked_add(repair_hold))
+                .ok_or(QuoteRefused::Overflow)?;
+        }
+        Ok(total)
+    }
+
     /// `"<name>:<64 hex>"` of: name; the system text AS SENT (the owner's instructions plus what ai-client adds to
     /// them); schema of `I`; schema of `O` AS SENT; the layout version of the user block. NOT the models, their
     /// order, the cap or the rates, so a model switch moves no digest. This is memo's `prompt_digest`.

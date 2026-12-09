@@ -11,7 +11,8 @@ use crate::cap::{CapLedger, Spent};
 use crate::engine::{Engine, Route};
 use crate::errors::{AllowanceError, CapError, LedgerFault, NestError};
 use crate::fakes::{Op, Script};
-use crate::ids::{AllowanceKey, DayCap, MeterId, SealReason, WorkKey};
+use crate::ids::{AllowanceKey, AnyPayer, DayCap, MeterId, SealReason, WorkKey};
+use crate::reads::Scope;
 
 use super::super::fixture::Fixture;
 use super::super::kit::*;
@@ -317,7 +318,7 @@ pub(in super::super) async fn c27(fx: &Fixture) {
     naming.sort();
     assert_eq!(
         naming,
-        ["ensure_wallet_in", "lock_wallet_in", "set_aside_in", "set_closed_work_hold_in", "top_up_in", "transfer_credit_in"],
+        ["ensure_wallet_in", "set_aside_in", "set_closed_work_hold_in", "top_up_in"],
         "the public operations taking a caller's connection or transaction are not the authorized set"
     );
 }
@@ -463,6 +464,30 @@ pub(in super::super) async fn c29(fx: &Fixture) {
         bare + 1,
         "a nested cap adds one children read per level, not one per call"
     );
+
+    // audit reads existence, stored counters, and recomputed sums in ONE statement per scope so
+    // concurrent writes never produce a torn snapshot and false drift.
+    let today = fx.ledger.today(AnyPayer::from(payer)).await.must().day;
+    for scope in [
+        Scope::Allowance(akey),
+        Scope::Cap(key),
+        Scope::PayerDay { payer: AnyPayer::from(payer), day: today },
+    ] {
+        mark(fx, &log).await;
+        assert!(fx.ledger.audit(scope).await.must().is_empty(), "audit {scope:?}");
+        assert_eq!(statements(fx, &log).await, 1, "audit {scope:?} is one statement");
+    }
+    let unknown_payer = crate::ids::Payer::from_test_uuid(Uuid::new_v4());
+    for missing_scope in [
+        Scope::Allowance(crate::fakes::test_allowance_key()),
+        Scope::Cap(WorkKey::from(Uuid::new_v4())),
+        Scope::PayerDay { payer: AnyPayer::from(unknown_payer), day: today },
+    ] {
+        mark(fx, &log).await;
+        assert!(fx.ledger.audit(missing_scope).await.is_err(), "missing {missing_scope:?}");
+        assert_eq!(statements(fx, &log).await, 1, "missing audit {missing_scope:?} is one statement");
+    }
+
     let _ = (alw, nested);
     drop(guard);
 }

@@ -32,7 +32,7 @@ use crate::usd::Usd;
 ///
 /// Two constructors, two billing behaviours:
 /// - [`Line::of`] — legacy capped: `bill` charges `min(share, amount)`; any excess past the
-///   set-aside is absorbed by Root Signal. `amount` is the ceiling.
+///   set-aside is absorbed by the operator. `amount` is the ceiling.
 /// - [`Line::actual_cost`] — the work's full true share is charged with zero absorbed; `amount`
 ///   is still set aside and held against the wallet balance, but the final bill may exceed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,7 +44,7 @@ pub struct Line {
 }
 
 impl Line {
-    /// Legacy capped line. `bill` charges at most `amount`; overruns are absorbed by Root Signal.
+    /// Legacy capped line. `bill` charges at most `amount`; overruns are absorbed by the operator.
     /// An amount of zero sets nothing aside and could never be billed, so it is refused here and not found out by a CHECK.
     pub fn of(line_id: LineId, unit_id: UnitId, amount: Usd) -> Result<Line, BadValue> {
         if amount == Usd::ZERO {
@@ -174,7 +174,7 @@ impl WalletNow {
 }
 
 code_enum! {
-    /// Why money came in: a customer paid; Root Signal gave it (the opening credit); Root Signal fixed a wrong bill. An audit can tell a
+    /// Why money came in: a customer paid; the operator gave it (the opening credit); the operator fixed a wrong bill. An audit can tell a
     /// payment from an apology.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum TopUpKind {
@@ -223,7 +223,7 @@ pub struct BillOptions<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Bill {
     pub billed: Usd,
-    /// What the parts cost beyond their lines: Root Signal's, written down and never dropped.
+    /// What the parts cost beyond their lines: absorbed by the operator, written down and never dropped.
     pub absorbed: Usd,
 }
 
@@ -359,7 +359,7 @@ pub enum LineState {
     },
 }
 
-/// One UTC day: what came in, what was billed, and what Root Signal absorbed past the lines. A bill lands on the day its bill ran.
+/// One UTC day: what came in, what was billed, and what the operator absorbed past the lines. A bill lands on the day its bill ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DailyTotal {
     pub day: Day,
@@ -368,28 +368,33 @@ pub struct DailyTotal {
     pub absorbed: Usd,
 }
 
+#[cfg(feature = "contract-suite")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WalletCounter {
+pub(crate) enum WalletCounter {
     ToppedUp,
+    #[cfg(feature = "pg")]
     TransferredIn,
     Billed,
+    #[cfg(feature = "pg")]
     TransferredOut,
     Held,
 }
 
 /// One stored counter that disagrees with its recomputation from rows. All five are above zero by CHECK, so `Usd` holds them.
+#[cfg(feature = "contract-suite")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WalletDrift {
-    pub counter: WalletCounter,
-    pub stored: Usd,
-    pub recomputed: Usd,
+pub(crate) struct WalletDrift {
+    pub(crate) counter: WalletCounter,
+    pub(crate) stored: Usd,
+    pub(crate) recomputed: Usd,
 }
 
 /// The result of a `reset_daily_budget` call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BudgetReset {
-    /// The generation was advanced; `period` is the new opaque token; `remaining` is headroom in the new period.
-    Reset { period: String, remaining: Usd },
+    /// The generation was advanced; `period` is the new opaque token; `remaining` is headroom in
+    /// the new period (`Remaining::Over` when carried outstanding purchases exceed the daily cap).
+    Reset { period: String, remaining: crate::reads::Remaining },
     /// The token did not match current state; the caller should re-read and retry.
     PeriodChanged,
     /// The payer has no positive finite daily cap; reset is not applicable.
@@ -417,6 +422,11 @@ pub trait Wallets: Send + Sync {
     /// Exactly `last_days` rows, today first; a day with nothing in it is zeros. Only bills count: work still running is held and in no day.
     async fn daily_totals(&self, p: Payer, last_days: NonZeroU8)
         -> Result<Vec<DailyTotal>, ReadError>;
-    /// Recomputes the five stored counters from rows; empty means every one agrees.
+}
+
+/// Internal projection-counter verifier used by the crate's own contract suite.
+#[cfg(feature = "contract-suite")]
+#[async_trait]
+pub(crate) trait AuditWallet: Send + Sync {
     async fn audit_wallet(&self, p: Payer) -> Result<Vec<WalletDrift>, ReadError>;
 }

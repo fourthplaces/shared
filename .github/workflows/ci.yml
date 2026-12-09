@@ -10,15 +10,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
-          components: clippy
+          components: clippy, rust-src
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --lib --tests
       - run: cargo test -p live-view --features axum --lib --tests
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p live-view --all-targets --features axum -- -D warnings
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run budget Postgres contract suite and money scenarios
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: |
+          cargo test -p budget --test pg_suite --test break_lifecycle_pg -- --include-ignored
+          cargo run -p budget --example money_scenarios_on_postgres
+      - name: Run places Postgres suite
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: |
+          cargo test -p places --tests -- --include-ignored --test-threads=1
 
   ts:
     runs-on: ubuntu-latest

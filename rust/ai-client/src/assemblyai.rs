@@ -49,9 +49,10 @@ pub(crate) enum Fault {
     Status { code: u16 },
     /// The job's status is `error`.
     JobFailed,
-    /// The job finished and is billed, and then the paragraphs fetch failed (design Q33). `billed` is the job's own
-    /// price when its seconds and model are known; `ending` is what the failed fetch means for the call.
-    ParagraphsFailed { billed: Option<Usd>, ending: Ending },
+    /// The job finished and is billed, and then the paragraphs fetch failed (design Q33). Because
+    /// AssemblyAI states no dollar figure on the wire, `failed()` settles this as `FailCost::unknown()`
+    /// rather than booking a locally estimated list price as a vendor-stated invoice.
+    ParagraphsFailed { ending: Ending },
 }
 
 impl From<NoReply> for Fault {
@@ -114,17 +115,17 @@ impl Hearer for AssemblyAi {
 }
 
 /// The scripted transcriber calls this too, so a scripted fault is sorted exactly as a real one. The vendor's proof
-/// stays in the vendor's file: a job it ended as `error` is free by its own quoted sentence, a finished job whose
-/// paragraphs then failed is billed at its own price, and everything else is unknown, the money-safe direction.
+/// stays in the vendor's file: a job it ended as `error` is free by its own quoted sentence, and everything else
+/// (including `ParagraphsFailed`, where the vendor states no dollar figure on the wire) stays `unknown`, the
+/// money-safe direction so a locally estimated list price never masquerades as a provider-stated invoice.
 pub(crate) fn failed(fault: Fault) -> RequestFailed {
     let cost = match &fault {
         Fault::JobFailed => FailCost::not_acted_on(FAILED_JOB_FREE),
-        Fault::ParagraphsFailed { billed: Some(billed), .. } => FailCost::stated(*billed),
         Fault::NoReply(NoReply::Hung | NoReply::Dropped)
         | Fault::BodyFailed
         | Fault::Garbled
         | Fault::Status { .. }
-        | Fault::ParagraphsFailed { billed: None, .. } => FailCost::unknown(),
+        | Fault::ParagraphsFailed { .. } => FailCost::unknown(),
     };
     RequestFailed { ending: classify(&fault), cost }
 }
@@ -165,14 +166,15 @@ async fn exchange(http: &AuthedHttp, models: &'static [Model], audio: AudioBody,
         .and_then(Value::as_f64)
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
         .map(Duration::from_secs_f64);
-    // The job is finished and billed whatever happens next, so a failed fetch books it at its own price.
+    // The job finished and may be billed; if the paragraphs fetch fails, `ParagraphsFailed` settles
+    // `FailCost::unknown()` so we never stamp a list estimate as a provider-stated invoice.
     let segments = match paragraphs(http, &id).await {
         Ok(segments) => segments,
-        Err(inner) => return Err(Fault::ParagraphsFailed { billed, ending: classify(&inner) }),
+        Err(inner) => return Err(Fault::ParagraphsFailed { ending: classify(&inner) }),
     };
 
     let cost = match billed {
-        Some(usd) => Bill::stated(usd),
+        Some(usd) => Bill::listed(usd),
         None => Bill::unknown(),
     };
     let text = done.get("text").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -281,5 +283,29 @@ fn text_field(root: &Map<String, Value>, key: &str) -> Result<String, Fault> {
     match root.get(key).and_then(Value::as_str) {
         Some(text) => Ok(text.to_owned()),
         None => Err(Fault::Garbled),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use budget::{CallCost, Price};
+    use serde_json::json;
+
+    #[test]
+    fn assemblyai_list_pricing_and_paragraphs_failure_are_honest() {
+        let raw_secs = json!(3600);
+        let Some(usd) = billed(Some(crate::models::UNIVERSAL_2), Some(&raw_secs)) else {
+            panic!("universal-2 hourly rate");
+        };
+        let bill = Bill::listed(usd);
+        let Ok(price) = Price::new(usd) else {
+            panic!("positive price");
+        };
+        assert_eq!(bill.call(), CallCost::at_price(price));
+        assert_ne!(bill.call(), CallCost::stated(usd));
+
+        let req_failed = failed(Fault::ParagraphsFailed { ending: Ending::World });
+        assert_eq!(req_failed.cost, FailCost::unknown());
     }
 }

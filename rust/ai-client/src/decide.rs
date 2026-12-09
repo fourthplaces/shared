@@ -222,12 +222,12 @@ where
         return Ok(Jev::NotAsked);
     }
 
-    match mode {
+    let _probe_guard = match mode {
         Mode::Measuring { max_calls } => {
             // Counted only now, when the request will actually go: a call that never sends books nothing and is not
             // counted (rosetta.contract.md:251-259).
             match inner.counters.claim(digest, max_calls) {
-                Claim::Granted => {}
+                Claim::Granted => None,
                 Claim::Spent => {
                     guard(check.name(), "ended");
                     return Ok(Jev::NotAsked);
@@ -239,14 +239,15 @@ where
                 }
             }
         }
-        Mode::JevFirst => {
-            if inner.counters.is_latched(digest) {
+        Mode::JevFirst => match inner.counters.jev_gate(digest) {
+            crate::counters::JevGate::Skip => {
                 guard(check.name(), "jev_refused");
                 return Ok(Jev::NotAsked);
             }
-        }
-        Mode::Measured { .. } => {}
-    }
+            crate::counters::JevGate::Proceed(probe) => probe,
+        },
+        Mode::Measured { .. } => None,
+    };
 
     let Billing::Metered(rates) = JEV_1_13.billing() else {
         return Err(Unanswered::new(Reason::OnOurSide(OurSide::NO_RATES), none_paid()));
@@ -292,6 +293,9 @@ where
                 ctx.watch.failed(1, Trouble::OurSetup);
                 let refusal = Refusal { why: OurSide::SERVED_ANOTHER_MODEL, shut: false, sent: true };
                 return refused(ctx, check, mode, digest, refusal, vec![paid_ref]);
+            }
+            if matches!(mode, Mode::JevFirst) {
+                inner.counters.clear_cooldown(digest);
             }
             ctx.watch.answered(1, JEV_1_13);
             let options = &call.options;
@@ -340,19 +344,17 @@ where
             guard(check.name(), "jev_refused");
             Ok(Jev::Asked { receipts, pick: None })
         }
-        // Jev is unavailable; the fallback prompt answers. Latch this check off Jev only on
-        // persistent check/model refusals that shut no window (account/429 refusals shut the
-        // window for `SHUT_FOR` instead), logging the latch transition once per process so
-        // steady-state traffic does not flood logs. Per-input 413 / TOO_LONG end in
-        // `Ending::TooBig` and never reach `refused`.
+        // Jev is unavailable; the fallback prompt answers. Cool this check down off Jev for
+        // `COOLDOWN_FOR` (half-open) on per-check refusals that shut no vendor window, so a
+        // single malformed input cannot permanently disable Jev for the process lifetime.
         Mode::JevFirst => {
-            if sent && !shut && inner.counters.latch(digest) {
+            if sent && !shut && inner.counters.cool_down(digest, &inner.clock) {
                 tracing::error!(
                     name: "ai_client.account",
                     vendor = "typesafe",
                     check = check.name(),
                     why = why.words(),
-                    "latched check off Jev for this process"
+                    "cooling check down off Jev (half-open)"
                 );
             }
             guard(check.name(), "jev_refused");
@@ -459,10 +461,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jev_first_latches_on_422_and_skips_jev_on_next_call() {
-        let (ai, jev_calls, _clock) = client_with_decider(
+    async fn jev_first_cools_down_on_422_and_recovers_after_cooldown() {
+        let ok_pick = || JevReply {
+            served_as: Some(JEV_1_13.slug().to_owned()),
+            pick: Some(RawPick {
+                choice: "no".to_owned(),
+                probabilities: vec![("yes".to_owned(), 0.1), ("no".to_owned(), 0.9)],
+                confidence: Some(0.8),
+            }),
+            cost: Bill::unknown(),
+        };
+        let (ai, jev_calls, clock) = client_with_decider(
             vec![Reply::answer(YesNo::Yes), Reply::answer(YesNo::Yes)],
-            vec![Err(typesafe::failed(Fault::Status { code: 422, error_type: None }))],
+            vec![
+                Err(typesafe::failed(Fault::Status { code: 422, error_type: None })),
+                Ok(ok_pick()),
+                Ok(ok_pick()),
+            ],
         );
         let spend = FakeLedger::open().paying();
 
@@ -471,10 +486,23 @@ mod tests {
         assert_eq!(first.receipts.len(), 2, "first call paid Jev (422) and then fallback");
         assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
 
-        let second = ai.decide(&JEV_CHECK_422, &"second".to_owned(), &spend).await.expect("second call skips latched Jev");
+        let second = ai.decide(&JEV_CHECK_422, &"second".to_owned(), &spend).await.expect("second call skips cooling-down Jev");
         assert_eq!(second.answer, YesNo::Yes);
-        assert_eq!(second.receipts.len(), 1, "latched Jev must not be called or billed again");
+        assert_eq!(second.receipts.len(), 1, "cooling-down Jev must not be called or billed again");
         assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // After COOLDOWN_FOR (300 s), Jev is probed half-open and recovers permanently on success.
+        clock.advance(std::time::Duration::from_secs(301));
+        let third = ai.decide(&JEV_CHECK_422, &"third".to_owned(), &spend).await.expect("half-open probe recovers Jev");
+        assert_eq!(third.answer, YesNo::No);
+        assert_eq!(third.answered_by, JEV_1_13);
+        assert_eq!(third.receipts.len(), 1);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 2);
+
+        let fourth = ai.decide(&JEV_CHECK_422, &"fourth".to_owned(), &spend).await.expect("recovered Jev stays active");
+        assert_eq!(fourth.answer, YesNo::No);
+        assert_eq!(fourth.answered_by, JEV_1_13);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -550,5 +578,50 @@ mod tests {
         assert_eq!(third.answered_by, JEV_1_13);
         assert_eq!(third.receipts.len(), 1);
         assert_eq!(jev_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn jev_first_half_open_probe_413_does_not_rearm_300s_cooldown() {
+        static JEV_CHECK_PROBE: Check<String, YesNo> = Check::jev_first("jev-probe-test", "yes or no", &FALLBACK);
+        let ok_pick = JevReply {
+            served_as: Some(JEV_1_13.slug().to_owned()),
+            pick: Some(RawPick {
+                choice: "no".to_owned(),
+                probabilities: vec![("yes".to_owned(), 0.1), ("no".to_owned(), 0.9)],
+                confidence: Some(0.8),
+            }),
+            cost: Bill::unknown(),
+        };
+        let (ai, jev_calls, clock) = client_with_decider(
+            vec![Reply::answer(YesNo::Yes), Reply::answer(YesNo::Yes), Reply::answer(YesNo::Yes)],
+            vec![
+                Err(typesafe::failed(Fault::Status { code: 422, error_type: None })),
+                Err(typesafe::failed(Fault::Status { code: 413, error_type: None })),
+                Ok(ok_pick),
+            ],
+        );
+        let spend = FakeLedger::open().paying();
+
+        // 1. 422 enters 300s cooldown.
+        let r1 = ai.decide(&JEV_CHECK_PROBE, &"bad".to_owned(), &spend).await.expect("422 falls back");
+        assert_eq!(r1.answer, YesNo::Yes);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // 2. While cooling down, Jev is skipped.
+        let r2 = ai.decide(&JEV_CHECK_PROBE, &"during".to_owned(), &spend).await.expect("skipped during cooldown");
+        assert_eq!(r2.answer, YesNo::Yes);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // 3. After 301s, probe runs and hits 413 (TooBig) — must NOT re-arm a fresh 300s cooldown!
+        clock.advance(std::time::Duration::from_secs(301));
+        let r3 = ai.decide(&JEV_CHECK_PROBE, &"too-big-probe".to_owned(), &spend).await.expect("413 falls back");
+        assert_eq!(r3.answer, YesNo::Yes);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Very next call (0s later!) immediately probes Jev and succeeds.
+        let r4 = ai.decide(&JEV_CHECK_PROBE, &"good".to_owned(), &spend).await.expect("immediate recovery");
+        assert_eq!(r4.answer, YesNo::No);
+        assert_eq!(r4.answered_by, JEV_1_13);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 3);
     }
 }

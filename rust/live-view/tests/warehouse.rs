@@ -94,7 +94,8 @@ async fn warehouse_resume_and_two_hops() {
         watch.next().await.unwrap().unwrap(),
         Frame::Replace {
             cursor: current.cursor.clone(),
-            value: current.value.clone()
+            value: current.value.clone(),
+            truncated: false,
         }
     );
     let resume = |view: Inventory, q| view.watch(q, Some(current.cursor.clone()));
@@ -232,4 +233,118 @@ async fn a_silent_diff_preserves_the_last_delivered_patch_base() {
         quantity: 12,
     }]));
     assert!(matches!(watch.next().await,Some(Ok(Frame::Patch{base,patch:12,..})) if base==cursor));
+}
+
+#[tokio::test]
+async fn bounded_truncation_propagates_across_snapshots_patches_and_projections() {
+    let items: Arc<Mutex<Vec<Stock>>> = Arc::new(Mutex::new(vec![
+        Stock { id: 1, quantity: 10 },
+        Stock { id: 2, quantity: 20 },
+        Stock { id: 3, quantity: 30 },
+    ]));
+    let (events, _) = broadcast::channel::<()>(8);
+    let cap = 2usize;
+
+    let items_r = items.clone();
+    let events_r = events.clone();
+    let upstream: Inventory = Arc::new(host().define_bounded(
+        binding("Pat", "stock_bounded/v1"),
+        move |_| {
+            let rows = items_r.lock().unwrap().clone();
+            async move { Ok(Bounded::from_limit(rows, cap)) }.boxed()
+        },
+        move |_| {
+            Box::pin(stream::unfold(events_r.subscribe(), |mut rx| async move {
+                rx.recv().await.ok().map(|()| (Wakeup::Changed, rx))
+            }))
+        },
+        Some(Arc::new(ordered_list(|s: &Stock| s.id))),
+    ));
+
+    let projected = project(
+        host(),
+        binding("Pat", "stock_projected/v1"),
+        upstream.clone(),
+        |rows: &StockList| {
+            rows.iter()
+                .map(|r| Stock {
+                    id: r.id,
+                    quantity: r.quantity * 10,
+                })
+                .collect::<StockList>()
+        },
+        Some(Arc::new(ordered_list(|s: &Stock| s.id))),
+    );
+
+    // 1. Over cap (3 > 2): read & initial watch frame carry truncated=true.
+    let snap = projected.read(AisleQuery(1)).await.unwrap();
+    assert_eq!(snap.value.len(), 2);
+    assert!(snap.truncated);
+    let snap_json = serde_json::to_string(&snap).unwrap();
+    assert!(snap_json.contains("\"truncated\":true"));
+
+    // Resuming with matching cursor yields Unchanged and preserves truncated=true.
+    let mut resumed = projected.watch(AisleQuery(1), Some(snap.cursor.clone()));
+    let unchanged = resumed.next().await.unwrap().unwrap();
+    assert_eq!(
+        unchanged,
+        Frame::Unchanged {
+            cursor: snap.cursor.clone()
+        }
+    );
+    let Applied::Ready(kept) = reduce_frame(Some(snap.clone()), unchanged, |s, p| projected.apply(s, p)) else {
+        panic!("unchanged failed")
+    };
+    assert!(kept.truncated);
+
+    // 2. Removing the hidden 3rd item (rows stay [1, 2], truncated flips true -> false)
+    //    must change cursor and emit a frame clearing truncated=false.
+    let mut watch = projected.watch(AisleQuery(1), None);
+    let first = watch.next().await.unwrap().unwrap();
+    let Applied::Ready(mut current) = reduce_frame(None, first, |s, p| projected.apply(s, p)) else {
+        panic!("replace failed")
+    };
+    assert!(current.truncated);
+
+    items.lock().unwrap().pop();
+    let _ = events.send(());
+    let cleared_frame = watch.next().await.unwrap().unwrap();
+    let Applied::Ready(after_clear) = reduce_frame(Some(current.clone()), cleared_frame, |s, p| projected.apply(s, p)) else {
+        panic!("clear failed")
+    };
+    assert!(!after_clear.truncated);
+    assert_ne!(after_clear.cursor, current.cursor);
+    let clear_json = serde_json::to_string(&after_clear).unwrap();
+    assert!(!clear_json.contains("truncated"));
+    current = after_clear;
+
+    // 3. Re-exceeding cap while also mutating a visible item emits a Patch with truncated=true.
+    {
+        let mut guard = items.lock().unwrap();
+        guard[0].quantity = 11;
+        guard.push(Stock { id: 4, quantity: 40 });
+    }
+    let _ = events.send(());
+    let patch_frame = watch.next().await.unwrap().unwrap();
+    assert!(matches!(patch_frame, Frame::Patch { truncated: true, .. }));
+    let Applied::Ready(after_patch) = reduce_frame(Some(current), patch_frame, |s, p| projected.apply(s, p)) else {
+        panic!("patch failed")
+    };
+    assert!(after_patch.truncated);
+    assert_eq!(after_patch.value[0].quantity, 110);
+
+    // 4. Shrinking back below cap while mutating emits a Patch with truncated=false.
+    {
+        let mut guard = items.lock().unwrap();
+        guard.pop();
+        guard[0].quantity = 12;
+    }
+    let _ = events.send(());
+    let shrink_frame = watch.next().await.unwrap().unwrap();
+    assert!(matches!(shrink_frame, Frame::Patch { truncated: false, .. }));
+    let Applied::Ready(after_shrink) = reduce_frame(Some(after_patch), shrink_frame, |s, p| projected.apply(s, p)) else {
+        panic!("shrink patch failed")
+    };
+    assert!(!after_shrink.truncated);
+    assert_eq!(after_shrink.value[0].quantity, 120);
 }

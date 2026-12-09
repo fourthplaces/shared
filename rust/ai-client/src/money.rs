@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use budget::{CallCost, Hold, HoldError, MissFactor, Split, Usd};
+use budget::{CallCost, Hold, HoldError, MissFactor, Price, Split, Usd};
 
 use crate::models::{Billing, Context, Model, Rates};
 
@@ -12,7 +12,7 @@ use crate::models::{Billing, Context, Model, Rates};
 pub(crate) struct Bill {
     call: CallCost,
     /// `None` when the cost is `unknown` and stays counted at its hold: a missing figure is not a free call.
-    stated: Option<Usd>,
+    figure: Option<Usd>,
 }
 
 impl Bill {
@@ -20,14 +20,28 @@ impl Bill {
     pub(crate) fn stated(usd: Usd) -> Bill {
         Bill {
             call: CallCost::stated(usd),
-            stated: (usd != Usd::ZERO).then_some(usd),
+            figure: (usd != Usd::ZERO).then_some(usd),
+        }
+    }
+
+    /// Cost computed from our own rate table because the vendor response states usage/duration
+    /// rather than a dollar figure. Settled via `CallCost::at_price` so `budget` records `listed = true`
+    /// and `Sum::is_confirmed()` never mistakes an estimate for a provider-stated invoice.
+    /// Zero becomes `unknown`, matching `stated`.
+    pub(crate) fn listed(usd: Usd) -> Bill {
+        match Price::new(usd) {
+            Ok(price) => Bill {
+                call: CallCost::at_price(price),
+                figure: Some(usd),
+            },
+            Err(_) => Bill::unknown(),
         }
     }
 
     pub(crate) fn unknown() -> Bill {
         Bill {
             call: CallCost::unknown(),
-            stated: None,
+            figure: None,
         }
     }
 
@@ -36,7 +50,7 @@ impl Bill {
     }
 
     pub(crate) fn micro_usd(self) -> Option<u64> {
-        self.stated.map(Usd::micro_usd)
+        self.figure.map(Usd::micro_usd)
     }
 }
 

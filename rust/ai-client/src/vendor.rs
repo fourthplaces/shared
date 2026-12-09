@@ -75,6 +75,10 @@ pub(crate) struct Repair {
     /// never the caller's input and never vendor text. For a call with `.validate` it can also be the caller's check's words about what the
     /// model wrote: the model is shown them, so a caller words them about the answer and puts nothing in them it would not show it.
     pub(crate) error: String,
+    /// Per-model upper bound on the encoded repair request (`first_body_len + prompt.repair_headroom()`),
+    /// enforced inside `send_one` before `request_byte_limit` so `Prompt::reservation_for` is a
+    /// mathematically sound upper bound on both asks.
+    pub(crate) max_body_bytes: Option<usize>,
 }
 
 /// A function the model calls, as the vendor is offered it: the name, the words the model reads, and the schema in the vendor's dialect.

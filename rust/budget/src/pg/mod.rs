@@ -138,6 +138,12 @@ const MIGRATIONS: &[Migration] = &[
         "budget.line_hold",
         include_str!("../../migrations/0014_closed_work_hold.sql"),
     ),
+    // `day_admission` is a new function: `to_regproc` finds it.
+    Migration::new(
+        "0015_day_admission_and_reset_remaining",
+        "budget.day_admission",
+        include_str!("../../migrations/0015_day_admission_and_reset_remaining.sql"),
+    ),
 ];
 
 /// The app's answer to "does this worker still own this work?", asked inside the transaction that would spend or

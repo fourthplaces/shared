@@ -18,11 +18,13 @@ fn list_frame_and_timeline_laws() {
     let old = Snapshot {
         cursor: Cursor("a".into()),
         value: rev[0].clone(),
+        truncated: false,
     };
     let patch = Frame::Patch {
         base: old.cursor.clone(),
         cursor: Cursor("b".into()),
         patch: c.diff(&old.value, &rev[1]).unwrap(),
+        truncated: false,
     };
     let apply = |s: &Vec<u8>, p: &Vec<Splice<u8>>| c.apply(s, p);
     assert_eq!(reduce_frame(None, patch.clone(), apply), Applied::Reset);
@@ -42,6 +44,7 @@ fn list_frame_and_timeline_laws() {
                 insert,
                 delete_count: 0,
             }],
+            truncated: false,
         };
         assert_eq!(
             reduce_frame(Some(old.clone()), frame, apply),

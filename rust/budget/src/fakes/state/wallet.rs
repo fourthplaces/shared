@@ -8,10 +8,10 @@ use crate::errors::{ReadError, Sqlstate, WalletError};
 use crate::ids::{Cap, IdemKey, LineId, Reference, UnitId};
 use crate::reads::Applied;
 #[cfg(feature = "contract-suite")]
-use crate::wallet::{SetAside, Line, WalletState};
+use crate::wallet::{Line, SetAside, WalletCounter, WalletDrift, WalletState};
 use crate::wallet::{
-    Bill, DailyTotal, Activity, BillOptions, Billing, LineState, ActivityPage, ActivityOptions, ActivityCursor,
-    ToppedUp, TopUp, TopUpKind, WalletCounter, WalletCounters, WalletDrift, WalletNow,
+    Activity, ActivityCursor, ActivityOptions, ActivityPage, Bill, BillOptions, Billing, DailyTotal,
+    LineState, TopUp, TopUpKind, ToppedUp, WalletCounters, WalletNow,
 };
 
 use super::*;
@@ -419,6 +419,7 @@ impl State {
         Ok(out)
     }
 
+    #[cfg(feature = "contract-suite")]
     pub(crate) fn audit_wallet(&self, p: Payer) -> Result<Vec<WalletDrift>, ReadError> {
         let w = self.wallet_row(p)?;
         let (topped_up, billed, held) = self.wallet_sums(p, w);

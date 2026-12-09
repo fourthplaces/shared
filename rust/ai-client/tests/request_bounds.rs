@@ -228,3 +228,89 @@ async fn a_repair_that_crosses_a_price_threshold_reserves_at_the_new_rate() {
     assert_eq!(first.held.micro_usd(), 11_550);
     assert_eq!(second.held.micro_usd(), (body_len(repair) as u64 * 550_000).div_ceil(1_000_000) + 2_750);
 }
+
+#[tokio::test]
+async fn reservation_for_bounds_all_models_and_repairs_and_is_tighter_than_maximum() {
+    let job = prompt(&[HAIKU_5_5, LUNA]).with_request_byte_limit(bound(96_000));
+    let small = Input { text: "short planning input".into() };
+    let quote = job.reservation_for(&small).expect("small input quotes");
+    let max_quote = job.maximum_reservation().expect("max quote");
+    assert!(quote < max_quote, "per-input quote {quote} must be tighter than ceiling {max_quote}");
+
+    // Every model fails with garbled first + garbled repair (4 paid native holds total):
+    // actual holds must never exceed `reservation_for(&small)`.
+    let (script, recorded) = Script::new()
+        .on(&job, [Reply::Garbled, Reply::Garbled, Reply::Garbled, Reply::Garbled])
+        .recording();
+    let ledger = FakeLedger::open();
+    let err = AiClient::scripted(script, clock())
+        .json(&job, &small, &ledger.paying())
+        .await
+        .expect_err("all four attempts garbled");
+    assert_eq!(err.receipts.len(), 4);
+    assert_eq!(recorded.bodies().len(), 4);
+    assert!(
+        held(&ledger) <= quote,
+        "recorded holds {} exceeded reservation_for {}",
+        held(&ledger),
+        quote
+    );
+
+    // Works without `request_byte_limit` too, and rejects oversized inputs with `InputTooBig`.
+    let unbounded = prompt(&[HAIKU_5_5, LUNA]);
+    assert!(unbounded.reservation_for(&small).is_ok());
+    let oversized = Input { text: "x".repeat(96_000) };
+    assert_eq!(job.reservation_for(&oversized), Err(QuoteRefused::InputTooBig));
+}
+
+#[tokio::test]
+async fn reservation_for_picture_covers_first_and_repair_with_page_allowance() {
+    let job: Prompt<Picture, Answer> = Prompt::new("bounded-picture-quote", "Read this page.", &[HAIKU_5_5, LUNA], 1_000)
+        .with_request_byte_limit(bound(96_000));
+    let page = Picture::pdf_page(bytes::Bytes::from_static(b"%PDF-1.4 one page"));
+    let quote = job.reservation_for(&page).expect("picture quotes");
+    assert!(quote < job.maximum_reservation().expect("max picture quote"));
+
+    let ledger = FakeLedger::open();
+    let ai = AiClient::scripted(
+        Script::new().on(&job, [Reply::Garbled, Reply::Garbled, Reply::Garbled, Reply::answer(json!({"value":"ok"}))]),
+        clock(),
+    );
+    let result = ai.json(&job, &page, &ledger.paying()).await.expect("fallback repaired");
+    assert_eq!(result.receipts.len(), 4);
+    assert!(
+        held(&ledger) <= quote,
+        "picture holds {} exceeded reservation_for {}",
+        held(&ledger),
+        quote
+    );
+}
+
+#[tokio::test]
+async fn oversized_repair_past_headroom_marks_model_unreadable_and_falls_back() {
+    // 100 max_tokens -> repair_headroom = 2,848 bytes.
+    let job: Prompt<Input, Answer> = Prompt::new("headroom-cap", "Answer JSON.", &[HAIKU_5_5, LUNA], 100)
+        .with_request_byte_limit(bound(96_000));
+    let input = Input { text: "small".into() };
+    let quote = job.reservation_for(&input).expect("quotes");
+
+    // First model returns a 4 KB valid JSON answer rejected by `.validate` (exceeding
+    // `repair_headroom = 2,848 B`): repair must be skipped as Mark::Unreadable (zero second
+    // hold on Haiku) and Luna answers on the next attempt!
+    let huge_bad = "bad-value ".repeat(400);
+    let (script, recorded) = Script::new()
+        .on(&job, [Reply::answer(json!({"value": huge_bad})), Reply::answer(json!({"value":"from-luna"}))])
+        .recording();
+    let ledger = FakeLedger::open();
+    let answered = AiClient::scripted(script, clock())
+        .json(&job, &input, &ledger.paying())
+        .validate(|ans: &Answer| {
+            if ans.value == "from-luna" { Ok(()) } else { Err("rejected by caller".to_owned()) }
+        })
+        .await
+        .expect("fallback model succeeds after oversized repair skipped");
+    assert_eq!(answered.answer.value, "from-luna");
+    assert_eq!(answered.answered_by, LUNA);
+    assert_eq!(recorded.bodies().len(), 2, "Haiku first ask + Luna first ask (oversized Haiku repair skipped)");
+    assert!(held(&ledger) <= quote);
+}

@@ -22,7 +22,7 @@ use crate::ids::{
 use crate::reads::{Applied, Scope, Sum};
 use crate::usd::Usd;
 use crate::wallet::{
-    SetAside, Balance, Bill, DailyTotal, Activity, BillOptions, Billing, Line, LineState, ActivityOptions,
+    AuditWallet, SetAside, Balance, Bill, DailyTotal, Activity, BillOptions, Billing, Line, LineState, ActivityOptions,
     ToppedUp, TopUp, TopUpKind, WalletNow, WalletState, Wallets,
 };
 
@@ -432,7 +432,7 @@ async fn six_asks_at_once_for_the_last_fifty_cents_land_one_and_the_debt_stops_a
     assert_eq!((landed.len(), refused), (1, 5), "{answers:?}");
     assert_eq!(everything(fx, p).await.len(), 2, "the top-up and the one line that landed");
 
-    // The one job set aside ends at two dollars: billed its line, never past it, and the dollar past it is Root Signal's, written down.
+    // The one job set aside ends at two dollars: billed its line, never past it, and the dollar past it is absorbed by the operator, written down.
     let Some(line) = landed.first() else {
         panic!("one ask landed")
     };

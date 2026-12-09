@@ -275,4 +275,67 @@ mod pg_only {
         drop((ea, eb));
         drop_scratch(db, pool).await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn sealed_meter_closes_under_ntp_clock_skew_while_open_meter_stays_open() {
+        let (db, pool) = scratch(true).await;
+        let now = Arc::new(std::sync::Mutex::new(t0() + chrono::Duration::seconds(5)));
+        let now_for_clock = now.clone();
+        let clock = Clock::from_fn(move || *now_for_clock.lock().unwrap());
+        let amb = AmbientPayer::named("brk-ntp-pg");
+        let l = PgLedger::open(
+            pool.clone(),
+            Setup { policy: policy(4), clock, payers: &[(AnyPayer::Ambient(amb), DayCap::Unmetered)] },
+        )
+        .await
+        .unwrap();
+        let l_bg = l.clone();
+        let r = tokio::spawn(async move {
+            let p = test_payer();
+            l_bg.create_payer(p, DayCap::Limited(Usd::dollars(50))).await.unwrap();
+            let k = test_allowance_key();
+            let a = l_bg.allowance(p, &k, Usd::dollars(50)).await.unwrap();
+
+            let open_live = begin(&a).await;
+            let m_open = open_live.meter();
+            let g_open = Arc::new(tokio::sync::Semaphore::new(0));
+            let h_open = gated(&open_live.spend, pr(Usd::dollars(2)), &g_open, RC::Stated(Usd::dollars(1)));
+
+            let sealed_live = begin(&a).await;
+            let m_sealed = sealed_live.meter();
+            let g_sealed = Arc::new(tokio::sync::Semaphore::new(0));
+            let h_sealed = gated(&sealed_live.spend, pr(Usd::dollars(2)), &g_sealed, RC::Stated(Usd::dollars(1)));
+
+            eventually("both holds in flight", || async {
+                l_bg.admission(Scope::Cap(m_open)).await.unwrap().unconfirmed == Usd::dollars(2)
+                    && l_bg.admission(Scope::Cap(m_sealed)).await.unwrap().unconfirmed == Usd::dollars(2)
+            })
+            .await;
+
+            // Simulate a sweeping host whose clock is 5s behind the reserving host (`created_at > now`).
+            *now.lock().unwrap() = t0();
+            assert_eq!(l_bg.seal_swept(&m_sealed).await.unwrap(), Applied::Now);
+
+            let open_sweep = l_bg.close_abandoned(Abandon::Caps(&[m_open]), Duration::ZERO, nz(5)).await.unwrap();
+            assert_eq!(open_sweep.closed, 0, "open meter hold newer than sweeper clock must not close");
+
+            let sealed_sweep = l_bg.close_abandoned(Abandon::Caps(&[m_sealed]), Duration::ZERO, nz(5)).await.unwrap();
+            assert_eq!((sealed_sweep.closed, sealed_sweep.held), (1, Usd::dollars(2)), "sealed meter hold must close despite clock skew");
+
+            g_open.add_permits(1);
+            g_sealed.add_permits(1);
+            assert!(h_open.await.unwrap().is_ok());
+            assert!(h_sealed.await.unwrap().is_ok());
+            let _ = open_live.end().await;
+            let _ = sealed_live.end().await;
+        })
+        .await;
+        let _ = l.flush(Duration::from_secs(5)).await;
+        drop(l);
+        drop_scratch(db, pool).await;
+        if let Err(e) = r {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
 }

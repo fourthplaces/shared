@@ -134,7 +134,7 @@ pub(crate) type Judge<'a, T> = dyn Fn(&Model, &WriteReply) -> Verdict<T> + Sync 
 
 /// What one request to one model came to, after its row (if any) is in `receipts`.
 enum Sent {
-    Reply(WriteReply),
+    Reply { reply: WriteReply, body_len: usize },
     /// An explicit prompt bound stops the whole job, including an oversized repair, before another hold.
     RequestBoundExceeded,
     /// The model is done and the list goes on.
@@ -173,7 +173,16 @@ async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCal
         Ok(bytes) => bytes,
         Err(why) => return Sent::End(Reason::OnOurSide(why)),
     };
-    if request_byte_limit.is_some_and(|limit| body.len() > limit.get()) {
+    let body_len = body.len();
+    // Enforce the per-model repair delta cap BEFORE `request_byte_limit` so a pathological
+    // oversized garbled reply marks that model unreadable (allowing fallback) rather than
+    // over-holding past `Prompt::reservation_for` or misclassifying as `Reason::InputTooBig`.
+    if let Some(repair) = &call.repair {
+        if repair.max_body_bytes.is_some_and(|max_bytes| body_len > max_bytes) {
+            return Sent::Mark(Mark::Unreadable);
+        }
+    }
+    if request_byte_limit.is_some_and(|limit| body_len > limit.get()) {
         return Sent::RequestBoundExceeded;
     }
     // A chat states how many bytes any request body may hold, and the money it can ever hold is priced at that figure, so a body over it is refused here, free,
@@ -237,7 +246,7 @@ async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCal
         Attempt::Replied { reply, paid_ref } => {
             receipts.push(paid_ref);
             account_tokens(model, operation, paid_ref, held_in_tokens, held_out_tokens, reply.usage);
-            Sent::Reply(reply)
+            Sent::Reply { reply, body_len }
         }
     }
 }
@@ -318,19 +327,36 @@ fn first_ask<I, O>(prompt: &Prompt<I, O>, model: &Model, system: &str, schema: &
     }
 }
 
+/// The encoded byte length of `first_ask` for every model on the prompt's list, using the exact
+/// same `WriteCall` and `openrouter::encode` path as `walk_list`. Free and pure: no client, no
+/// hold, no I/O.
+pub(crate) fn first_requests_for_laid<I, O: JsonSchema>(
+    prompt: &Prompt<I, O>,
+    laid: &Laid,
+) -> Result<Vec<(Model, usize)>, OurSide> {
+    let shown = Shown {
+        turns: Arc::from([Turn::User { text: laid.user.clone() }]),
+        picture: laid.picture.clone(),
+        tools: None,
+        input: None,
+    };
+    let system = layout::system(prompt.instructions());
+    let schema = Arc::new(schema::sent::<O>());
+    let mut lengths = Vec::with_capacity(prompt.models().len());
+    for model in prompt.models() {
+        let body = openrouter::encode(&first_ask(prompt, model, &system, &schema, &shown))?;
+        lengths.push((*model, body.len()));
+    }
+    Ok(lengths)
+}
+
 /// The bytes of the biggest first request a plain call sends for the user block `user`, over every model on the prompt's list. Free and pure: no
 /// client, no hold, no I/O. The request is `first_ask`'s and the bytes are `openrouter::encode`'s, which is what every `Writer` encodes with.
 /// `Err` when a request cannot be written. A repair ask is not measured: it holds a reply that no model has written yet.
 pub(crate) fn largest_first_request<I, O: JsonSchema>(prompt: &Prompt<I, O>, user: String) -> Result<usize, OurSide> {
-    let shown = Shown { turns: Arc::from([Turn::User { text: user }]), picture: None, tools: None, input: None };
-    let system = layout::system(prompt.instructions());
-    let schema = Arc::new(schema::sent::<O>());
-    let mut largest = 0;
-    for model in prompt.models() {
-        let body = openrouter::encode(&first_ask(prompt, model, &system, &schema, &shown))?;
-        largest = largest.max(body.len());
-    }
-    Ok(largest)
+    let laid = Laid { user, picture: None, value: None };
+    let lengths = first_requests_for_laid(prompt, &laid)?;
+    Ok(lengths.into_iter().map(|(_, len)| len).max().unwrap_or(0))
 }
 
 async fn walk_list<I, O, T>(ctx: &Ctx<'_>, prompt: &Prompt<I, O>, shown: Shown, judge: &Judge<'_, T>, ask: Ask) -> Result<Replied<T>, Unanswered>
@@ -351,8 +377,8 @@ where
 
     for model in all_models.iter().take(limit) {
         let call = first_ask(prompt, model, &system, &schema, &shown);
-        let reply = match send_one(ctx, model, prompt.give_up_for(model), &call, ask, &mut receipts, prompt.request_byte_limit()).await {
-            Sent::Reply(reply) => reply,
+        let (reply, first_body_len) = match send_one(ctx, model, prompt.give_up_for(model), &call, ask, &mut receipts, prompt.request_byte_limit()).await {
+            Sent::Reply { reply, body_len } => (reply, body_len),
             Sent::RequestBoundExceeded => return ended(Reason::InputTooBig, receipts),
             Sent::Mark(mark) => {
                 marks.push(mark);
@@ -383,14 +409,22 @@ where
         // The tools stay listed (a conversation that holds calls must name them) but are barred: a repair asks for an answer, never a tool call. Measured 2026-10-20 (probe 3, one draw each):
         // `none` with tools listed was a 200 at Luna, Haiku 5.5 and Mercury, and all three wrote the strict JSON; Mercury had written prose in 2 of 2 final replies under `auto`, which is the
         // reply that lands here. The judge is still the first ask's, so a vendor that ignores `none` and calls a tool anyway is read as a message, as before.
+        let repair_max_body_bytes = ask
+            .largest_body
+            .is_none()
+            .then(|| first_body_len.saturating_add(prompt.repair_headroom()));
         let again = WriteCall {
-            repair: Some(Repair { reply: reply.content, error }),
+            repair: Some(Repair {
+                reply: reply.content,
+                error,
+                max_body_bytes: repair_max_body_bytes,
+            }),
             tools: call.tools.as_ref().map(|tools| Arc::new(Tools { callable: false, ..(**tools).clone() })),
             ..call
         };
         match send_one(ctx, model, prompt.give_up_for(model), &again, Ask { operation: ask.repair_operation, ..ask }, &mut receipts, prompt.request_byte_limit()).await {
             Sent::RequestBoundExceeded => return ended(Reason::InputTooBig, receipts),
-            Sent::Reply(second) => match judge(model, &second) {
+            Sent::Reply { reply: second, .. } => match judge(model, &second) {
                 Verdict::Answer(value) => return Ok(Replied { value, text: second.content, answered_by: *model, receipts }),
                 Verdict::Stop(reason) => return ended(reason, receipts),
                 // A model that gave an unreadable reply and then declined, or was unreadable again, is unreadable:

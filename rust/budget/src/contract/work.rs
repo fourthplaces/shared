@@ -1347,17 +1347,30 @@ pub(super) async fn c107(fx: &Fixture) {
     let worker = Worker::of(fx).await;
     let a = a.work(&key(), worker.authority()).await.must();
     let b = b.work(&key(), worker.authority()).await.must();
+    let day1 = crate::Day::of(fx.clock.now());
     let old = ReservationId::for_new_row();
     let previous = a.reserve_purchase(old, price(70)).await.must();
+    // Same-day open purchase is counted once (never double-counted as carried).
+    let adm_day1 = fx.ledger.admission(Scope::PayerDay { payer: payer.into(), day: day1 }).await.must();
+    assert_eq!((adm_day1.counted.at_most(), adm_day1.unconfirmed), (usd(70), usd(70)));
     fx.clock.advance(Duration::from_secs(86400));
+    // `Reads::admission(PayerDay)` must include carried prior-day open purchases, matching `day_verdict`.
+    let day2 = crate::Day::of(fx.clock.now());
+    let adm = fx.ledger.admission(Scope::PayerDay { payer: payer.into(), day: day2 }).await.must();
+    assert_eq!((adm.counted.at_most(), adm.unconfirmed), (usd(70), usd(70)));
     let new = ReservationId::for_new_row();
     assert!(matches!(b.reserve_purchase(new,price(40)).await, Err(PurchaseError::Exhausted(e)) if e.unconfirmed == usd(70)));
     let current = b.reserve_purchase(new,price(30)).await.must();
+    // Day 2 counts 70 carried + 30 today; Day 1 must NOT count Day 2's open purchase.
+    let adm_day2 = fx.ledger.admission(Scope::PayerDay { payer: payer.into(), day: day2 }).await.must();
+    assert_eq!((adm_day2.counted.at_most(), adm_day2.unconfirmed), (usd(100), usd(100)));
+    let adm_day1_after = fx.ledger.admission(Scope::PayerDay { payer: payer.into(), day: day1 }).await.must();
+    assert_eq!((adm_day1_after.counted.at_most(), adm_day1_after.unconfirmed), (usd(70), usd(70)));
     assert!(matches!(a.reserve_purchase(old,price(71)).await, Err(PurchaseError::TermsChanged(_))));
-    previous.settle(usd(55)).await.must();
-    a.reserve_purchase(old,price(70)).await.must().settle(usd(55)).await.must();
-    assert!(matches!(previous.settle(usd(56)).await, Err(PurchaseError::CostChanged{..})));
-    current.settle(Usd::ZERO).await.must();
+    previous.settle(price(55)).await.must();
+    a.reserve_purchase(old,price(70)).await.must().settle(price(55)).await.must();
+    assert!(matches!(previous.settle(price(56)).await, Err(PurchaseError::CostChanged{..})));
+    current.settle_free().await.must();
     assert_eq!(a.close().await.must(), Sum::Final {total: usd(55), listed: Usd::ZERO});
     assert_eq!(b.close().await.must(), Sum::Final {total: Usd::ZERO, listed: Usd::ZERO});
 }
@@ -1370,8 +1383,8 @@ pub(super) async fn c108(fx: &Fixture) {
     let work = allowance.work(&work_key, worker.authority()).await.must();
     let purchase = work.reserve_purchase(crate::ReservationId::for_new_row(), price(500_000)).await.must();
 
-    purchase.settle(usd(570_000)).await.must();
-    purchase.settle(usd(570_000)).await.must();
+    purchase.settle(price(570_000)).await.must();
+    purchase.settle(price(570_000)).await.must();
 
     let overrun = fx.ledger.overrun(&work_key).await.must().must();
     assert_eq!(overrun.kind, crate::usd::HoldKind::Purchase);

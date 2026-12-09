@@ -203,9 +203,11 @@ async fn delivers_json_snapshot_sse_patches_unchanged_resume_and_revoke() {
             base,
             cursor,
             patch,
+            truncated,
         } => {
             assert_eq!(base, snap.cursor);
             assert_ne!(cursor, snap.cursor);
+            assert!(!truncated);
             assert_eq!(patch.len(), 1);
             assert_eq!(patch[0].index, 1);
             assert_eq!(patch[0].delete_count, 0);
@@ -308,6 +310,7 @@ async fn sse_handles_multiple_accept_headers_midstream_refusal_and_first_frame_s
         Ok(Frame::Replace {
             cursor: Cursor("c1".into()),
             value: 1,
+            truncated: false,
         }),
         Err(LiveViewError::Refused),
     ]));
@@ -330,6 +333,7 @@ async fn sse_handles_multiple_accept_headers_midstream_refusal_and_first_frame_s
             Frame::Replace {
                 cursor: Cursor("c1".into()),
                 value: 1,
+                truncated: false,
             },
             Frame::Revoke,
         ]
@@ -342,6 +346,7 @@ async fn sse_handles_multiple_accept_headers_midstream_refusal_and_first_frame_s
         Box::pin(futures_util::stream::iter([Ok(Frame::Replace {
             cursor: Cursor("c1".into()),
             value: bad_map,
+            truncated: false,
         })]));
     let bad_resp = sse_response(bad_frames).await;
     assert_eq!(bad_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);

@@ -133,9 +133,15 @@ pub enum PurchaseError {
 }
 
 impl Purchase {
-    /// Record the service's measured bill on its original reservation. Repeating the same bill is safe.
-    pub async fn settle(&self, cost: Usd) -> Result<(), PurchaseError> {
-        self.record(cost, crate::engine::Returned::Ok).await
+    /// Record the service's measured non-zero bill on its original reservation. Repeating the same bill is safe.
+    /// A verified `$0` settlement goes through `settle_free()` so a defaulted `Usd::ZERO` can never clear a hold silently.
+    pub async fn settle(&self, cost: crate::Price) -> Result<(), PurchaseError> {
+        self.record(cost.usd(), crate::engine::Returned::Ok).await
+    }
+
+    /// Record a verified zero-cost settlement for an accepted purchase whose final bill was genuinely `$0`.
+    pub async fn settle_free(&self) -> Result<(), PurchaseError> {
+        self.record(Usd::ZERO, crate::engine::Returned::Ok).await
     }
 
     /// The service answered that it accepted no work and charged nothing.
@@ -305,6 +311,7 @@ impl Spend {
 /// sweep, never by a drop.
 struct CapGuard {
     cancel: Arc<AtomicBool>,
+    hub: Arc<Hub>,
     armed: bool,
 }
 
@@ -312,6 +319,7 @@ impl Drop for CapGuard {
     fn drop(&mut self) {
         if self.armed {
             self.cancel.store(true, Ordering::SeqCst);
+            self.hub.wake_all_route_waiters();
         }
     }
 }
@@ -355,6 +363,7 @@ where
     );
     let mut guard = CapGuard {
         cancel: own,
+        hub: hub.clone(),
         armed: true,
     };
     let value = f(spend).await;

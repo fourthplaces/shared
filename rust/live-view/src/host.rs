@@ -1,4 +1,4 @@
-use crate::{reduce_frame, Applied, Codec, Cursor, Frame, LiveViewError, Never, Snapshot};
+use crate::{reduce_frame, Applied, Bounded, Codec, Cursor, Frame, LiveViewError, Never, Snapshot};
 use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
@@ -97,7 +97,7 @@ pub struct Host {
     signer: Arc<dyn Signer>,
     pairs: Arc<Mutex<CursorPairs>>,
 }
-type Read<Q, S> = Arc<dyn Fn(Q) -> BoxFuture<'static, Result<S, ReadError>> + Send + Sync>;
+type Read<Q, S> = Arc<dyn Fn(Q) -> BoxFuture<'static, Result<Bounded<S>, ReadError>> + Send + Sync>;
 type Topics<Q> = Arc<dyn Fn(&Q) -> Wakeups + Send + Sync>;
 type Patcher<S, P> = Option<Arc<dyn Codec<S, P>>>;
 pub struct Defined<Q, S, P = Never> {
@@ -120,6 +120,26 @@ impl Host {
         read: impl Fn(Q) -> BoxFuture<'static, Result<S, ReadError>> + Send + Sync + 'static,
         topics: impl Fn(&Q) -> Wakeups + Send + Sync + 'static,
         codec: Patcher<S, P>,
+    ) -> Defined<Q, S, P>
+    where
+        S: Send + 'static,
+    {
+        self.define_bounded(
+            binding,
+            move |q| {
+                let fut = read(q);
+                Box::pin(async move { fut.await.map(Bounded::complete) })
+            },
+            topics,
+            codec,
+        )
+    }
+    pub fn define_bounded<Q, S, P>(
+        &self,
+        binding: Binding,
+        read: impl Fn(Q) -> BoxFuture<'static, Result<Bounded<S>, ReadError>> + Send + Sync + 'static,
+        topics: impl Fn(&Q) -> Wakeups + Send + Sync + 'static,
+        codec: Patcher<S, P>,
     ) -> Defined<Q, S, P> {
         Defined {
             host: self.clone(),
@@ -135,7 +155,7 @@ impl Host {
         q: &Q,
         s: &S,
     ) -> Result<Cursor, LiveViewError> {
-        self.cursor(binding, q, s)
+        self.cursor(binding, q, s, false)
     }
     /// Pair a downstream cursor with the upstream cursor that produced it under `binding`.
     pub fn pair_cursor(&self, binding: &Binding, downstream: &Cursor, upstream: &Cursor) {
@@ -159,8 +179,13 @@ impl Host {
         binding: &Binding,
         q: &Q,
         s: &S,
+        truncated: bool,
     ) -> Result<Cursor, LiveViewError> {
-        let input = fingerprint(&("live-view/v1", binding, fingerprint(q)?, fingerprint(s)?))?;
+        let input = if truncated {
+            fingerprint(&("live-view/v1", binding, fingerprint(q)?, fingerprint(s)?, true))?
+        } else {
+            fingerprint(&("live-view/v1", binding, fingerprint(q)?, fingerprint(s)?))?
+        };
         Ok(self.signer.sign(&input))
     }
 }
@@ -172,17 +197,28 @@ fn change<S: Clone, P>(
     codec: Option<&dyn Codec<S, P>>,
 ) -> Option<Frame<S, P>> {
     let cursor = next.cursor.clone();
+    let truncated = next.truncated;
     let frame = match baseline.as_ref() {
         None if since == Some(&cursor) => Frame::Unchanged { cursor },
         Some(old) if old.cursor == cursor => return None,
-        Some(old) if codec.is_some() => Frame::Patch {
-            base: old.cursor.clone(),
-            cursor,
-            patch: codec?.diff(&old.value, &next.value)?,
+        Some(old) if codec.is_some() => match codec?.diff(&old.value, &next.value) {
+            Some(patch) => Frame::Patch {
+                base: old.cursor.clone(),
+                cursor,
+                patch,
+                truncated,
+            },
+            None if old.truncated != next.truncated => Frame::Replace {
+                cursor,
+                value: next.value.clone(),
+                truncated,
+            },
+            None => return None,
         },
         _ => Frame::Replace {
             cursor,
             value: next.value.clone(),
+            truncated,
         },
     };
     *baseline = Some(next);
@@ -197,10 +233,11 @@ where
 {
     fn read(&self, q: Q) -> BoxFuture<'_, Result<Snapshot<S>, LiveViewError>> {
         Box::pin(async move {
-            let value = (self.read)(q.clone()).await?;
+            let Bounded { value, truncated } = (self.read)(q.clone()).await?;
             Ok(Snapshot {
-                cursor: self.host.cursor(&self.binding, &q, &value)?,
+                cursor: self.host.cursor(&self.binding, &q, &value, truncated)?,
                 value,
+                truncated,
             })
         })
     }
@@ -235,10 +272,10 @@ where
                     Err(ReadError::Revoked | ReadError::Failed(LiveViewError::NotFound)) if baseline.is_some() || since.is_some()=>{yield Frame::Revoke;break}
                     Err(e)=>Err(LiveViewError::from(e))?,
                     Ok(_) if dirty=>{needs_read=true;continue}
-                    Ok(value)=>{
-                        let cursor=host.cursor(&binding,&q,&value)?;
+                    Ok(Bounded{value,truncated})=>{
+                        let cursor=host.cursor(&binding,&q,&value,truncated)?;
                         needs_read=false;
-                        if let Some(frame)=change(&mut baseline,since.as_ref(),Snapshot{cursor,value},codec.as_deref()){
+                        if let Some(frame)=change(&mut baseline,since.as_ref(),Snapshot{cursor,value,truncated},codec.as_deref()){
                             yield frame
                         }
                     }
@@ -293,9 +330,14 @@ where
         Box::pin(async move {
             let upstream = self.upstream.read(q.clone()).await?;
             let value = (self.map)(&upstream.value);
-            let cursor = self.host.cursor(&self.binding, &q, &value)?;
+            let truncated = upstream.truncated;
+            let cursor = self.host.cursor(&self.binding, &q, &value, truncated)?;
             self.host.pair_cursor(&self.binding, &cursor, &upstream.cursor);
-            Ok(Snapshot { cursor, value })
+            Ok(Snapshot {
+                cursor,
+                value,
+                truncated,
+            })
         })
     }
     fn apply(&self, s: &T, p: &D) -> Option<T> {
@@ -345,16 +387,17 @@ where
                     Applied::Reset => { stream = up.watch(q.clone(), None); }
                     Applied::Ready(s) => {
                         let up_cursor = s.cursor.clone();
+                        let truncated = s.truncated;
                         let value = map(&s.value);
                         previous = Some(s);
-                        let cursor = host.cursor(&binding, &q, &value)?;
+                        let cursor = host.cursor(&binding, &q, &value, truncated)?;
                         host.pair_cursor(&binding, &cursor, &up_cursor);
                         if resumed_unchanged && since.as_ref() == Some(&cursor) {
-                            downstream = Some(Snapshot { cursor, value });
+                            downstream = Some(Snapshot { cursor, value, truncated });
                             continue;
                         }
                         let resume_since = if resumed_unchanged { None } else { since.as_ref() };
-                        if let Some(f) = change(&mut downstream, resume_since, Snapshot { cursor, value }, codec.as_deref()) {
+                        if let Some(f) = change(&mut downstream, resume_since, Snapshot { cursor, value, truncated }, codec.as_deref()) {
                             yield f;
                         }
                     }
@@ -384,6 +427,7 @@ mod tests {
                 Ok(Snapshot {
                     cursor: Cursor("up-1".into()),
                     value: 42,
+                    truncated: false,
                 })
             })
         }
@@ -432,6 +476,7 @@ mod tests {
         tx.send(Frame::Replace {
             cursor: Cursor("up-2".into()),
             value: 50,
+            truncated: false,
         })
         .unwrap();
 
@@ -442,8 +487,13 @@ mod tests {
 
         let f2 = stream.next().await.unwrap().unwrap();
         match f2 {
-            Frame::Replace { value, cursor } => {
+            Frame::Replace {
+                value,
+                cursor,
+                truncated,
+            } => {
                 assert_eq!(value, 100);
+                assert!(!truncated);
                 assert_eq!(
                     host.upstream_cursor(&binding, &cursor),
                     Some(Cursor("up-2".into()))

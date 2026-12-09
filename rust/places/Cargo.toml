@@ -1,0 +1,34 @@
+# places: holds the geographic places a provider identified, shared across workspaces. Accepts a provider-decoded Candidate, stores it once per (provider, feature_id), and returns a stable PlaceId.
+# Receipt: approved in codex/public-search-location, 2026-11-24.
+[package]
+name = "places"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+
+[lib]
+name = "places"
+path = "src/lib.rs"
+
+[dependencies]
+# sqlx: owns schema `places`, queries run at start (migrate) and on lookup/save/get. No macros on purpose: nothing here needs DATABASE_URL at compile time.
+sqlx.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+budget = { path = "../budget", default-features = false }
+# rustls: one TLS stack in the container. No http2: geocode calls are short one-shot requests, no multiplexing needed.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+# loopback axum server for lookup integration tests
+axum.workspace = true
+tokio.workspace = true
+# in-memory budget ledger for charge assertions
+budget = { path = "../budget", features = ["fakes"] }
+
+[lints]
+workspace = true

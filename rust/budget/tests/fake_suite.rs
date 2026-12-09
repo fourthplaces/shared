@@ -132,6 +132,7 @@ checks! {
     c106 => "C106",
     c107 => "C107",
     c108 => "C108",
+    c109 => "C109",
 }
 
 /// The list above is the suite: a check added to the crate must be added here.

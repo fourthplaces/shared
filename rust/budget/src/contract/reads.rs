@@ -262,7 +262,10 @@ pub(super) async fn c18(fx: &Fixture) {
     );
     assert_eq!((p.unclaimed, p.unclaimed_calls), (usd(200), 1));
     assert_eq!(p.free_calls, 2, "a free row is in free_calls only");
-    assert_eq!((p.unknown_bound, p.unknown_calls), (usd(2_000), 1));
+    assert_eq!(
+        (p.unknown_bound, p.unknown_calls, p.unknown_lost_calls),
+        (usd(2_000), 1, 1)
+    );
     assert_eq!((p.held, p.held_calls), (usd(1_000), 1));
     assert_eq!(
         (p.replayed, p.replayed_calls, p.voided_calls),
@@ -323,6 +326,16 @@ pub(super) async fn c18(fx: &Fixture) {
             .must()
             .counted.at_most(),
         usd(3_900)
+    );
+
+    // An unknown call that returned with an error (`ended = 'err'`) counts in `unknown_calls`
+    // and `unknown_bound`, never in `unknown_lost_calls` (which tracks only `ended = 'lost'`).
+    let unk_err = admit(fx, &route, 600).await;
+    settle(fx, &unk_err, unknown(Some(Returned::Err))).await.must();
+    let after_err = fx.ledger.spend_at(Counted::Meter(m)).await.must().parts();
+    assert_eq!(
+        (after_err.unknown_bound, after_err.unknown_calls, after_err.unknown_lost_calls),
+        (usd(600), 1, 0)
     );
 
     // Unopened ids: the matching *NotOpen; spend fails; spend_each tolerates (None is not a zero).
