@@ -51,7 +51,10 @@ pub const DEFAULT_PARTICIPANT_PALETTE: [&str; 8] = [
 
 /// Returns the deterministic hex color for `slot` wrapping cleanly over [`DEFAULT_PARTICIPANT_PALETTE`].
 pub fn palette_color_for_slot(slot: u8) -> &'static str {
-    DEFAULT_PARTICIPANT_PALETTE[usize::from(slot) % DEFAULT_PARTICIPANT_PALETTE.len()]
+    DEFAULT_PARTICIPANT_PALETTE
+        .get(usize::from(slot) % DEFAULT_PARTICIPANT_PALETTE.len())
+        .copied()
+        .unwrap_or("#5B84A6")
 }
 
 /// Default cap on concurrent sessions per principal (prevents runaway reconnect leaks).
@@ -193,24 +196,24 @@ impl<P> PresenceSwitchboard<P> {
         self.principal_slots.get(principal_id).copied()
     }
 
-    /// Deterministically assigns a non-colliding palette slot for `principal_id` (reusing any
-    /// existing slot for the same principal, then preferring unused slots starting from a stable hash).
+    /// Deterministically assigns a non-colliding palette slot for `principal_id`, reusing any
+    /// existing slot for the same principal and otherwise picking the first unused calm palette
+    /// slot sequentially (`0`, `1`, `2`, ...) so the first participants always receive maximally
+    /// distinct, high-contrast colors (slate blue, warm ochre, calm sage, ...).
     pub fn assign_palette_slot(&mut self, principal_id: &str) -> u8 {
         if let Some(&existing) = self.principal_slots.get(principal_id) {
             return existing;
         }
         let palette_len = self.config.palette_size.max(1);
-        let start = stable_slot_seed(principal_id, palette_len);
         let mut counts = vec![0usize; usize::from(palette_len)];
         for &slot in self.principal_slots.values() {
             if let Some(c) = counts.get_mut(usize::from(slot)) {
                 *c += 1;
             }
         }
-        let mut best_slot = start;
+        let mut best_slot = 0u8;
         let mut best_count = usize::MAX;
-        for offset in 0..palette_len {
-            let candidate = (start + offset) % palette_len;
+        for candidate in 0..palette_len {
             let count = counts.get(usize::from(candidate)).copied().unwrap_or(0);
             if count < best_count {
                 best_count = count;
@@ -546,16 +549,6 @@ impl<P> PresenceSwitchboard<P> {
     }
 }
 
-fn stable_slot_seed(principal_id: &str, palette_size: u8) -> u8 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in principal_id.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    let m = u64::from(palette_size.max(1));
-    u8::try_from(hash % m).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,9 +586,11 @@ mod tests {
             Err(PresenceError::SessionOwnedByAnotherPrincipal { .. })
         ));
 
-        // Same principal shares one palette slot across devices; distinct principal gets a distinct slot.
+        // Same principal shares one palette slot across devices; distinct principals receive
+        // sequential calm slots (0 = slate blue, 1 = warm ochre) for crisp contrast.
+        assert_eq!(craig_mac.palette_slot, 0);
         assert_eq!(craig_mac.palette_slot, craig_ipad.palette_slot);
-        assert_ne!(craig_mac.palette_slot, alex.palette_slot);
+        assert_eq!(alex.palette_slot, 1);
 
         // Most recent session points to Craig's iPad (2_000 > 1_000).
         assert_eq!(
@@ -627,14 +622,16 @@ mod tests {
     #[test]
     fn deduped_principals_and_surface_pings_expire_and_revoke() {
         let mut sb: PresenceSwitchboard<&'static str> = PresenceSwitchboard::default();
-        let _ = sb.upsert("mac", "local", "Craig", "board", 1_000);
-        let _ = sb.upsert("ipad", "local", "Craig", "surface:s1", 2_000);
-        let _ = sb.upsert("alex-1", "grant:g_alex", "Alex", "surface:s1", 1_500);
+        assert!(sb.upsert("mac", "local", "Craig", "board", 1_000).is_ok());
+        assert!(sb.upsert("ipad", "local", "Craig", "surface:s1", 2_000).is_ok());
+        assert!(sb.upsert("alex-1", "grant:g_alex", "Alex", "surface:s1", 1_500).is_ok());
 
         // Two devices for Craig collapse to ONE principal entry (preferring latest active `ipad`).
         let deduped = sb.deduped_principals();
         assert_eq!(deduped.len(), 2);
-        let craig = deduped.iter().find(|e| e.principal_id == "local").unwrap();
+        let Some(craig) = deduped.iter().find(|e| e.principal_id == "local") else {
+            panic!("expected local principal");
+        };
         assert_eq!(craig.session_id, "ipad");
 
         // Emit laser pings (coordinates clamped to 0..=1).
