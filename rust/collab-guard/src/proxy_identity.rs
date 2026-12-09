@@ -126,6 +126,15 @@ pub fn proxy_secret_from_env() -> Option<NonEmptySecret> {
         .and_then(|raw| NonEmptySecret::new(raw).ok())
 }
 
+/// Derives an isolated per-target subkey (e.g. `scope = "port:8651"`) from a host's master secret
+/// via HMAC-SHA256 so a compromised managed app can never forge `ProxyPrincipal` headers for any
+/// other app running on the same machine.
+pub fn derive_scoped_proxy_secret(master: &NonEmptySecret, scope: &str) -> NonEmptySecret {
+    let derived_hex = hmac_sha256_hex(master, format!("fourthplaces-proxy-subkey-v1:{scope}").as_bytes());
+    // HMAC-SHA256 hex is always 64 lowercase ASCII hex characters (never empty).
+    NonEmptySecret::new(derived_hex).unwrap_or_else(|_err| master.clone())
+}
+
 /// Pure RFC 2104 HMAC-SHA256 lowercase hex digest using `sha2::Sha256`.
 pub fn hmac_sha256_hex(secret: &NonEmptySecret, message: &[u8]) -> String {
     const BLOCK_LEN: usize = 64;

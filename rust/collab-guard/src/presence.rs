@@ -17,6 +17,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned when a caller attempts to mutate a presence session it does not own.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PresenceError {
+    #[error("presence session `{session_id}` belongs to another principal")]
+    SessionOwnedByAnotherPrincipal { session_id: String },
+}
 
 /// Default idle threshold before a live session dims to `Away` (8 seconds).
 pub const DEFAULT_AWAY_AFTER_MS: u64 = 8_000;
@@ -166,8 +174,9 @@ impl<P> PresenceSwitchboard<P> {
         best_slot
     }
 
-    /// Inserts or updates a live session, marking it `Active` and enforcing the per-principal
-    /// session cap (evicting the oldest session for that principal when full).
+    /// Inserts or updates a live session owned by `principal_id`, marking it `Active` and enforcing
+    /// both session ownership (one principal can never hijack another's `session_id`) and the
+    /// per-principal session cap.
     pub fn upsert(
         &mut self,
         session_id: impl Into<String>,
@@ -175,13 +184,20 @@ impl<P> PresenceSwitchboard<P> {
         label: impl Into<String>,
         payload: P,
         now_ms: u64,
-    ) -> PresenceEntry<P>
+    ) -> Result<PresenceEntry<P>, PresenceError>
     where
         P: Clone,
     {
         let session_id = session_id.into();
         let principal_id = principal_id.into();
         let label = label.into();
+
+        if let Some(existing) = self.sessions.get(&session_id) {
+            if existing.entry.principal_id != principal_id {
+                return Err(PresenceError::SessionOwnedByAnotherPrincipal { session_id });
+            }
+        }
+
         let palette_slot = self.assign_palette_slot(&principal_id);
 
         if !self.sessions.contains_key(&session_id) {
@@ -219,30 +235,54 @@ impl<P> PresenceSwitchboard<P> {
                 away_since_ms: None,
             },
         );
-        entry
+        Ok(entry)
     }
 
-    /// Transitions a session into `Away` (e.g. tab hidden or temporary socket drop), starting
-    /// the `suspend_grace_ms` countdown without immediately flashing the participant out.
-    pub fn mark_away(&mut self, session_id: &str, now_ms: u64) -> bool {
+    /// Transitions a session into `Away` strictly if owned by `owner_principal_id`.
+    pub fn mark_away(
+        &mut self,
+        session_id: &str,
+        owner_principal_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, PresenceError> {
         let Some(stored) = self.sessions.get_mut(session_id) else {
-            return false;
+            return Ok(false);
         };
+        if stored.entry.principal_id != owner_principal_id {
+            return Err(PresenceError::SessionOwnedByAnotherPrincipal {
+                session_id: session_id.to_string(),
+            });
+        }
         let changed = stored.entry.status != PresenceStatus::Away;
         stored.entry.status = PresenceStatus::Away;
         stored.entry.updated_at_ms = now_ms;
         if stored.away_since_ms.is_none() {
             stored.away_since_ms = Some(now_ms);
         }
-        changed
+        Ok(changed)
     }
 
-    /// Immediately removes one session (e.g. explicit clean sign-out) and releases the principal's
-    /// palette slot if no other sessions remain for that principal.
-    pub fn remove_session(&mut self, session_id: &str) -> Option<PresenceEntry<P>> {
-        let removed = self.sessions.remove(session_id)?.entry;
+    /// Immediately removes one session strictly if owned by `owner_principal_id`, releasing the
+    /// principal's palette slot if no other sessions remain for that principal.
+    pub fn remove_session(
+        &mut self,
+        session_id: &str,
+        owner_principal_id: &str,
+    ) -> Result<Option<PresenceEntry<P>>, PresenceError> {
+        if let Some(stored) = self.sessions.get(session_id) {
+            if stored.entry.principal_id != owner_principal_id {
+                return Err(PresenceError::SessionOwnedByAnotherPrincipal {
+                    session_id: session_id.to_string(),
+                });
+            }
+        } else {
+            return Ok(None);
+        }
+        let Some(removed) = self.sessions.remove(session_id).map(|s| s.entry) else {
+            return Ok(None);
+        };
         self.gc_unused_slot(&removed.principal_id);
-        Some(removed)
+        Ok(Some(removed))
     }
 
     /// Instantly removes ALL sessions belonging to `principal_id` (used on Hub grant revocation).
@@ -380,9 +420,29 @@ mod tests {
             max_sessions_per_principal: 2,
         });
 
-        let craig_mac = sb.upsert("s1", "local", "Craig", "board", 1_000);
-        let craig_ipad = sb.upsert("s2", "local", "Craig", "surface:dotwork", 2_000);
-        let alex = sb.upsert("s3", "grant:g_alex", "Alex", "board", 2_500);
+        let Ok(craig_mac) = sb.upsert("s1", "local", "Craig", "board", 1_000) else {
+            panic!("upsert s1");
+        };
+        let Ok(craig_ipad) = sb.upsert("s2", "local", "Craig", "surface:dotwork", 2_000) else {
+            panic!("upsert s2");
+        };
+        let Ok(alex) = sb.upsert("s3", "grant:g_alex", "Alex", "board", 2_500) else {
+            panic!("upsert s3");
+        };
+
+        // Cross-principal session hijack attempts (upsert, mark_away, remove) MUST fail closed!
+        assert!(matches!(
+            sb.upsert("s1", "grant:g_alex", "Alex", "hijack", 2_600),
+            Err(PresenceError::SessionOwnedByAnotherPrincipal { .. })
+        ));
+        assert!(matches!(
+            sb.mark_away("s1", "grant:g_alex", 2_600),
+            Err(PresenceError::SessionOwnedByAnotherPrincipal { .. })
+        ));
+        assert!(matches!(
+            sb.remove_session("s1", "grant:g_alex"),
+            Err(PresenceError::SessionOwnedByAnotherPrincipal { .. })
+        ));
 
         // Same principal shares one palette slot across devices; distinct principal gets a distinct slot.
         assert_eq!(craig_mac.palette_slot, craig_ipad.palette_slot);
@@ -394,8 +454,8 @@ mod tests {
             Some("s2")
         );
 
-        // Soft disconnect enters Away without expiring during the 15s grace window.
-        assert!(sb.mark_away("s3", 3_000));
+        // Soft disconnect by owner enters Away without expiring during the 15s grace window.
+        assert_eq!(sb.mark_away("s3", "grant:g_alex", 3_000), Ok(true));
         let mid_sweep = sb.sweep(12_000);
         assert!(mid_sweep.expired.is_empty());
         assert_eq!(sb.len(), 3);

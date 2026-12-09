@@ -25,14 +25,15 @@ pub use guard::{GuardError, GuardMode, LocalhostGuard};
 pub use identity::{Principal, PrincipalBadge, RevocationSignal, RevocationSwitch, VerifiedGrant};
 pub use lease::{FieldLease, FieldPath, LeaseConflict, LeaseError, LeaseTable};
 pub use presence::{
-    PresenceConfig, PresenceEntry, PresenceStatus, PresenceSweepDiff, PresenceSwitchboard,
-    DEFAULT_AWAY_AFTER_MS, DEFAULT_MAX_SESSIONS_PER_PRINCIPAL, DEFAULT_PALETTE_SIZE,
-    DEFAULT_SUSPEND_GRACE_MS,
+    PresenceConfig, PresenceEntry, PresenceError, PresenceStatus, PresenceSweepDiff,
+    PresenceSwitchboard, DEFAULT_AWAY_AFTER_MS, DEFAULT_MAX_SESSIONS_PER_PRINCIPAL,
+    DEFAULT_PALETTE_SIZE, DEFAULT_SUSPEND_GRACE_MS,
 };
 pub use proxy_identity::{
-    hmac_sha256_hex, proxy_secret_from_env, sign_proxy_identity, verify_proxy_identity,
-    ProxyIdentityError, ProxyPrincipal, ProxyRole, DEFAULT_PROXY_IDENTITY_MAX_AGE_MS,
-    PROXY_IDENTITY_HEADER, PROXY_IDENTITY_VERSION, PROXY_SECRET_ENV,
+    derive_scoped_proxy_secret, hmac_sha256_hex, proxy_secret_from_env, sign_proxy_identity,
+    verify_proxy_identity, ProxyIdentityError, ProxyPrincipal, ProxyRole,
+    DEFAULT_PROXY_IDENTITY_MAX_AGE_MS, PROXY_IDENTITY_HEADER, PROXY_IDENTITY_VERSION,
+    PROXY_SECRET_ENV,
 };
 pub use secret::{constant_time_eq, random_hex_token, sha256_hex, NonEmptySecret, SecretError};
 pub use surface_port::{
