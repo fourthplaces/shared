@@ -9,7 +9,48 @@
 export const SURFACE_PORT_VERSION = 1 as const;
 export const SURFACE_PORT_CHANNEL = 'fourthplaces:surface-port' as const;
 
-export type SurfaceCoeditCapability = 'single_driver' | 'shared';
+export type PrincipalKind = 'human' | 'personal_agent' | 'service_agent';
+
+export type SurfaceCoeditCapability = 'independent' | 'single_driver' | 'shared';
+
+export interface BatonHolder {
+  sessionId: string;
+  principalId: string;
+  label: string;
+  kind: PrincipalKind;
+  onBehalfOf?: string;
+  paletteSlot?: number;
+  activityLabel?: string;
+  claimedAtMs: number;
+  lastInputAtMs: number;
+}
+
+export interface NeedsHumanPrompt {
+  forPrincipalId?: string;
+  reason: string;
+  sinceMs: number;
+}
+
+export interface BatonSnapshot {
+  holder?: BatonHolder | null;
+  pausedAgent?: BatonHolder | null;
+  needsHuman?: NeedsHumanPrompt | null;
+  epoch: number;
+}
+
+export interface SurfacePing {
+  pingId: number;
+  surfaceId: string;
+  sessionId: string;
+  principalId: string;
+  label: string;
+  paletteSlot: number;
+  normX: number;
+  normY: number;
+  caption?: string;
+  atMs: number;
+  expiresAtMs: number;
+}
 
 export type SurfaceAppMessage =
   | {
@@ -31,6 +72,7 @@ export type SurfaceAppMessage =
       summary?: string;
       targetId?: string;
       interactiveDriver?: string;
+      selectionData?: Record<string, unknown>;
     }
   | {
       type: 'following';
@@ -88,7 +130,9 @@ export function parseSurfaceAppMessage(raw: unknown): SurfaceAppMessage | null {
           ? 'shared'
           : raw.coedit === 'single_driver'
             ? 'single_driver'
-            : null;
+            : raw.coedit === 'independent'
+              ? 'independent'
+              : null;
       if (!coedit) return null;
       return {
         type: 'capabilities',
@@ -112,12 +156,14 @@ export function parseSurfaceAppMessage(raw: unknown): SurfaceAppMessage | null {
       const summary = optString(raw.summary);
       const targetId = optString(raw.targetId);
       const interactiveDriver = optString(raw.interactiveDriver);
+      const selectionData = isRecord(raw.selectionData) ? raw.selectionData : undefined;
       return {
         type: 'activity',
         v: SURFACE_PORT_VERSION,
         ...(summary ? { summary } : {}),
         ...(targetId ? { targetId } : {}),
         ...(interactiveDriver ? { interactiveDriver } : {}),
+        ...(selectionData ? { selectionData } : {}),
       };
     }
     case 'following': {
@@ -193,14 +239,14 @@ export function unwrapSurfacePortEnvelope<M>(
 
 /** Deterministic shared palette slots (matches `collab_guard::DEFAULT_PALETTE_SIZE = 8`). */
 export const DEFAULT_PARTICIPANT_PALETTE = [
-  '#38BDF8', // sky
-  '#F472B6', // rose
-  '#34D399', // emerald
-  '#FBBF24', // amber
-  '#A78BFA', // violet
-  '#FB7185', // coral
-  '#2DD4BF', // teal
-  '#F97316', // orange
+  '#5B84A6', // muted slate blue
+  '#C67D3B', // warm ochre
+  '#3F8B6D', // calm sage
+  '#7E6B9B', // muted plum
+  '#B8863B', // soft amber
+  '#4B8D8B', // muted teal
+  '#B46552', // soft terracotta
+  '#5E6E9E', // dusty indigo
 ] as const;
 
 export function paletteColorForSlot(slot: number): string {

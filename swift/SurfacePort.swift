@@ -11,9 +11,55 @@ public enum SurfacePortConstants {
     public static let channel = "fourthplaces:surface-port"
 }
 
+public enum PrincipalKind: String, Codable, Equatable, Sendable {
+    case human = "human"
+    case personalAgent = "personal_agent"
+    case serviceAgent = "service_agent"
+}
+
 public enum SurfaceCoeditCapability: String, Codable, Equatable, Sendable {
+    case independent = "independent"
     case singleDriver = "single_driver"
     case shared = "shared"
+}
+
+public struct BatonHolder: Codable, Equatable, Sendable {
+    public let sessionId: String
+    public let principalId: String
+    public let label: String
+    public let kind: PrincipalKind
+    public let onBehalfOf: String?
+    public let paletteSlot: UInt8?
+    public let activityLabel: String?
+    public let claimedAtMs: UInt64
+    public let lastInputAtMs: UInt64
+}
+
+public struct NeedsHumanPrompt: Codable, Equatable, Sendable {
+    public let forPrincipalId: String?
+    public let reason: String
+    public let sinceMs: UInt64
+}
+
+public struct BatonSnapshot: Codable, Equatable, Sendable {
+    public let holder: BatonHolder?
+    public let pausedAgent: BatonHolder?
+    public let needsHuman: NeedsHumanPrompt?
+    public let epoch: UInt64
+}
+
+public struct SurfacePing: Codable, Equatable, Sendable {
+    public let pingId: UInt64
+    public let surfaceId: String
+    public let sessionId: String
+    public let principalId: String
+    public let label: String
+    public let paletteSlot: UInt8
+    public let normX: Float
+    public let normY: Float
+    public let caption: String?
+    public let atMs: UInt64
+    public let expiresAtMs: UInt64
 }
 
 /// Messages sent from an embedded app to its host container (`App -> Host`).

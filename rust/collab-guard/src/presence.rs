@@ -38,6 +38,34 @@ pub const DEFAULT_PALETTE_SIZE: u8 = 8;
 /// Default cap on concurrent sessions per principal (prevents runaway reconnect leaks).
 pub const DEFAULT_MAX_SESSIONS_PER_PRINCIPAL: usize = 8;
 
+/// Default TTL for non-destructive surface laser pings (3 seconds).
+pub const DEFAULT_SURFACE_PING_TTL_MS: u64 = 3_000;
+
+/// Maximum allowed TTL for a surface laser ping (8 seconds).
+pub const MAX_SURFACE_PING_TTL_MS: u64 = 8_000;
+
+/// Hard cap on simultaneously stored active pings (evicts oldest on overflow).
+const MAX_ACTIVE_PINGS: usize = 64;
+
+/// Non-destructive normalized `(0..1, 0..1)` laser-point ripple dropped by any viewer on any
+/// surface (including unmodified `single_driver` Remote Desktop / WebRTC streams).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfacePing {
+    pub ping_id: u64,
+    pub surface_id: String,
+    pub session_id: String,
+    pub principal_id: String,
+    pub label: String,
+    pub palette_slot: u8,
+    pub norm_x: f32,
+    pub norm_y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresenceConfig {
     pub away_after_ms: u64,
@@ -103,6 +131,8 @@ pub struct PresenceSwitchboard<P> {
     config: PresenceConfig,
     sessions: HashMap<String, StoredPresence<P>>,
     principal_slots: HashMap<String, u8>,
+    pings: Vec<SurfacePing>,
+    next_ping_id: u64,
 }
 
 impl<P> Default for PresenceSwitchboard<P> {
@@ -122,6 +152,8 @@ impl<P> PresenceSwitchboard<P> {
             config: safe_config,
             sessions: HashMap::new(),
             principal_slots: HashMap::new(),
+            pings: Vec::new(),
+            next_ping_id: 1,
         }
     }
 
@@ -285,7 +317,7 @@ impl<P> PresenceSwitchboard<P> {
         Ok(Some(removed))
     }
 
-    /// Instantly removes ALL sessions belonging to `principal_id` (used on Hub grant revocation).
+    /// Instantly removes ALL sessions and active pings belonging to `principal_id` (used on Hub grant revocation).
     pub fn revoke_principal(&mut self, principal_id: &str) -> Vec<PresenceEntry<P>> {
         let to_remove: Vec<String> = self
             .sessions
@@ -299,8 +331,71 @@ impl<P> PresenceSwitchboard<P> {
                 removed.push(s.entry);
             }
         }
+        self.pings.retain(|p| p.principal_id != principal_id);
         self.principal_slots.remove(principal_id);
         removed
+    }
+
+    /// Drops a non-destructive laser ping on `surface_id` at normalized `(norm_x, norm_y)` (`0..=1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_ping(
+        &mut self,
+        surface_id: impl Into<String>,
+        session_id: impl Into<String>,
+        principal_id: impl Into<String>,
+        label: impl Into<String>,
+        norm_x: f32,
+        norm_y: f32,
+        caption: Option<String>,
+        ttl_ms: Option<u64>,
+        now_ms: u64,
+    ) -> SurfacePing {
+        self.pings.retain(|p| p.expires_at_ms > now_ms);
+        let principal_id = principal_id.into();
+        let palette_slot = self.assign_palette_slot(&principal_id);
+        let ttl = ttl_ms
+            .unwrap_or(DEFAULT_SURFACE_PING_TTL_MS)
+            .clamp(500, MAX_SURFACE_PING_TTL_MS);
+        let ping = SurfacePing {
+            ping_id: self.next_ping_id,
+            surface_id: surface_id.into(),
+            session_id: session_id.into(),
+            principal_id,
+            label: label.into(),
+            palette_slot,
+            norm_x: if norm_x.is_finite() { norm_x.clamp(0.0, 1.0) } else { 0.5 },
+            norm_y: if norm_y.is_finite() { norm_y.clamp(0.0, 1.0) } else { 0.5 },
+            caption: caption
+                .map(|c| c.trim().chars().take(120).collect::<String>())
+                .filter(|c| !c.is_empty()),
+            at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl),
+        };
+        self.next_ping_id = self.next_ping_id.saturating_add(1);
+        if self.pings.len() >= MAX_ACTIVE_PINGS {
+            let excess = self.pings.len().saturating_sub(MAX_ACTIVE_PINGS - 1);
+            self.pings.drain(0..excess);
+        }
+        self.pings.push(ping.clone());
+        ping
+    }
+
+    /// Active unexpired laser pings targeting `surface_id` at `now_ms`.
+    pub fn active_pings_for(&self, surface_id: &str, now_ms: u64) -> Vec<SurfacePing> {
+        self.pings
+            .iter()
+            .filter(|p| p.surface_id == surface_id && p.expires_at_ms > now_ms)
+            .cloned()
+            .collect()
+    }
+
+    /// All active unexpired laser pings across all surfaces at `now_ms`.
+    pub fn all_active_pings(&self, now_ms: u64) -> Vec<SurfacePing> {
+        self.pings
+            .iter()
+            .filter(|p| p.expires_at_ms > now_ms)
+            .cloned()
+            .collect()
     }
 
     /// Advances idle/grace timers against monotonic `now_ms`:
@@ -344,6 +439,7 @@ impl<P> PresenceSwitchboard<P> {
                 expired.push(s.entry);
             }
         }
+        self.pings.retain(|p| p.expires_at_ms > now_ms);
         transitioned_to_away.sort();
         expired.sort_by(|a, b| {
             a.principal_id
@@ -369,6 +465,40 @@ impl<P> PresenceSwitchboard<P> {
                     .then_with(|| a.entry.session_id.cmp(&b.entry.session_id))
             })
             .map(|s| &s.entry)
+    }
+
+    /// Principal-deduplicated roster (one canonical entry per `principal_id`, preferring `Active`
+    /// over `Away` and then highest `last_active_at_ms`), so a solo human on Mac + iPad renders as
+    /// ONE avatar chip while per-session routing remains intact underneath.
+    pub fn deduped_principals(&self) -> Vec<PresenceEntry<P>>
+    where
+        P: Clone,
+    {
+        let mut by_principal: BTreeMap<&str, &PresenceEntry<P>> = BTreeMap::new();
+        for stored in self.sessions.values() {
+            let cand = &stored.entry;
+            match by_principal.get(cand.principal_id.as_str()) {
+                None => {
+                    by_principal.insert(cand.principal_id.as_str(), cand);
+                }
+                Some(&cur) => {
+                    let cand_rank = (
+                        cand.status == PresenceStatus::Active,
+                        cand.last_active_at_ms,
+                        cand.session_id.as_str(),
+                    );
+                    let cur_rank = (
+                        cur.status == PresenceStatus::Active,
+                        cur.last_active_at_ms,
+                        cur.session_id.as_str(),
+                    );
+                    if cand_rank > cur_rank {
+                        by_principal.insert(cand.principal_id.as_str(), cand);
+                    }
+                }
+            }
+        }
+        by_principal.into_values().cloned().collect()
     }
 
     /// Deterministic snapshot of all live sessions ordered by `(principal_id, session_id)`.
@@ -473,5 +603,42 @@ mod tests {
         let revoked = sb.revoke_principal("local");
         assert_eq!(revoked.len(), 2);
         assert!(sb.is_empty());
+    }
+
+    #[test]
+    fn deduped_principals_and_surface_pings_expire_and_revoke() {
+        let mut sb: PresenceSwitchboard<&'static str> = PresenceSwitchboard::default();
+        let _ = sb.upsert("mac", "local", "Craig", "board", 1_000);
+        let _ = sb.upsert("ipad", "local", "Craig", "surface:s1", 2_000);
+        let _ = sb.upsert("alex-1", "grant:g_alex", "Alex", "surface:s1", 1_500);
+
+        // Two devices for Craig collapse to ONE principal entry (preferring latest active `ipad`).
+        let deduped = sb.deduped_principals();
+        assert_eq!(deduped.len(), 2);
+        let craig = deduped.iter().find(|e| e.principal_id == "local").unwrap();
+        assert_eq!(craig.session_id, "ipad");
+
+        // Emit laser pings (coordinates clamped to 0..=1).
+        let p = sb.emit_ping(
+            "surf_rd",
+            "alex-1",
+            "grant:g_alex",
+            "Alex",
+            1.4,
+            -0.2,
+            Some("Check this button".into()),
+            Some(3_000),
+            2_000,
+        );
+        assert_eq!(p.norm_x, 1.0);
+        assert_eq!(p.norm_y, 0.0);
+        assert_eq!(sb.active_pings_for("surf_rd", 4_999).len(), 1);
+        assert_eq!(sb.active_pings_for("surf_rd", 5_000).len(), 0);
+
+        // Revoking Alex clears his live pings immediately.
+        sb.emit_ping("surf_rd", "alex-1", "grant:g_alex", "Alex", 0.5, 0.5, None, None, 6_000);
+        assert_eq!(sb.active_pings_for("surf_rd", 6_100).len(), 1);
+        sb.revoke_principal("grant:g_alex");
+        assert_eq!(sb.active_pings_for("surf_rd", 6_100).len(), 0);
     }
 }

@@ -15,14 +15,18 @@ pub const SURFACE_PORT_VERSION: u8 = 1;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceCoeditCapability {
-    /// Only one person drives the shared window/viewport at a time; others watch and point.
+    /// Independent local viewport (e.g. plain localhost dev server or third-party cloud WebView).
+    /// Each viewer interacts freely with their own DOM; no baton lock and no identity headers.
     #[default]
+    Independent,
+    /// Shared single framebuffer/OS mouse (Remote Desktop, WebRTC native app, Cua sandbox, Live SwiftUI runner).
+    /// One participant holds the `ControlBaton` at a time while others watch and laser-point.
     SingleDriver,
-    /// Multiple people hold independent viewports, selections, cursors, and personal undo stacks.
+    /// Multiple participants hold independent viewports, synced state, live cursors, and personal undo stacks.
     Shared,
 }
 
-/// Messages sent from an embedded app to its host container (`App → Host`).
+/// Messages sent from an embedded app to its host container (`App -> Host`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SurfaceAppMessage {
@@ -45,8 +49,8 @@ pub enum SurfaceAppMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface_id: Option<String>,
     },
-    /// Short live status cue for the card header (e.g. `"HeroCard.pc"`) and optional live-mode driver cue
-    /// for shared native previews (`"Alex is interacting"`).
+    /// Short live status cue for the card header (e.g. `"HeroCard.pc"`), optional selection context
+    /// for host chat/agents, and optional live-mode driver cue for shared native previews.
     #[serde(rename_all = "camelCase")]
     Activity {
         v: u8,
@@ -56,6 +60,8 @@ pub enum SurfaceAppMessage {
         target_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interactive_driver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_data: Option<serde_json::Value>,
     },
     /// Reports whether the local user is currently following a teammate inside the surface
     /// (`None` when Follow Mode breaks free on pan/zoom or manual stop).
@@ -111,6 +117,7 @@ mod tests {
                 summary: Some("HeroCard.pc".into()),
                 target_id: Some("node-hero".into()),
                 interactive_driver: None,
+                selection_data: Some(serde_json::json!({ "nodeId": "node-hero" })),
             },
             SurfaceAppMessage::Following {
                 v: SURFACE_PORT_VERSION,

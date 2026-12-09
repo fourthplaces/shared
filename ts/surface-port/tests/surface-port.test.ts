@@ -22,6 +22,13 @@ test('parseSurfaceAppMessage validates all 4 App -> Host messages and rejects in
       supportsFocus: true,
     },
     {
+      type: 'capabilities',
+      v: SURFACE_PORT_VERSION,
+      coedit: 'independent',
+      supportsFollow: false,
+      supportsFocus: false,
+    },
+    {
       type: 'engagement',
       v: SURFACE_PORT_VERSION,
       engaged: true,
@@ -32,6 +39,7 @@ test('parseSurfaceAppMessage validates all 4 App -> Host messages and rejects in
       v: SURFACE_PORT_VERSION,
       summary: 'HeroCard.pc',
       targetId: 'node-hero',
+      selectionData: { nodeId: 'node-hero', file: 'HeroCard.pc' },
     },
     {
       type: 'following',

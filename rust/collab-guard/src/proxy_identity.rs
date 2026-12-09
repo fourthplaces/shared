@@ -30,17 +30,61 @@ pub const DEFAULT_PROXY_IDENTITY_MAX_AGE_MS: u64 = 60_000;
 /// Maximum tolerated forward clock skew (5 seconds).
 const MAX_CLOCK_SKEW_MS: u64 = 5_000;
 
+/// Canonical principal ID representing the local machine/Hub owner.
+pub const CANONICAL_LOCAL_OWNER_ID: &str = "local";
+
+/// Returns true when `principal_id` names the local owner across Mothership (`"local"`) or
+/// standalone Dotwork (`"p:local-owner"`).
+pub fn is_local_owner_id(principal_id: &str) -> bool {
+    matches!(principal_id.trim(), "local" | "p:local-owner")
+}
+
+/// Canonicalizes local-owner aliases (`"p:local-owner"` -> `"local"`) while preserving other IDs.
+pub fn canonicalize_principal_id(principal_id: &str) -> String {
+    let trimmed = principal_id.trim();
+    if is_local_owner_id(trimmed) {
+        CANONICAL_LOCAL_OWNER_ID.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Three immutable member kinds aligned across Omono, Mothership, and Dotwork:
+/// - `Human`: person (`on_behalf_of` is `None`; only kind allowed `Owner` / grant management).
+/// - `PersonalAgent`: AI agent linked to a specific human (`on_behalf_of` is `Some(human_id)`;
+///   cascade-revokes when its human is revoked).
+/// - `ServiceAgent`: room/board/folder-owned AI agent (`on_behalf_of` is `None`; survives
+///   individual teammate departure, never manages grants).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    #[default]
+    Human,
+    PersonalAgent,
+    ServiceAgent,
+}
+
+impl PrincipalKind {
+    pub fn is_human(self) -> bool {
+        matches!(self, Self::Human)
+    }
+
+    pub fn is_agent(self) -> bool {
+        matches!(self, Self::PersonalAgent | Self::ServiceAgent)
+    }
+}
+
 /// Domain-free authorization role carried across a trusted host proxy into a shared surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyRole {
-    /// Local host owner or Co-Host device (full ownership inside the surface).
+    /// Local host owner or Co-Host device (full ownership inside the surface; strictly `Human`).
     Owner,
     /// Invited human teammate (can co-edit shared surfaces, cannot override owner hard locks).
     Collaborator,
     /// Read-only observer inside the surface.
     Viewer,
-    /// Delegated AI agent acting on behalf of a human principal (`on_behalf_of`).
+    /// AI agent (`PersonalAgent` acting `on_behalf_of` a human, or room-owned `ServiceAgent`).
     Agent,
 }
 
@@ -51,7 +95,11 @@ pub struct ProxyPrincipal {
     pub v: u8,
     pub principal_id: String,
     pub label: String,
+    #[serde(default)]
+    pub kind: PrincipalKind,
     pub role: ProxyRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette_slot: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,11 +116,18 @@ impl ProxyPrincipal {
         surface_id: impl Into<String>,
         issued_at_ms: u64,
     ) -> Self {
+        let kind = if role == ProxyRole::Agent {
+            PrincipalKind::ServiceAgent
+        } else {
+            PrincipalKind::Human
+        };
         Self {
             v: PROXY_IDENTITY_VERSION,
             principal_id: principal_id.into(),
             label: label.into(),
+            kind,
             role,
+            avatar_hash: None,
             palette_slot: None,
             on_behalf_of: None,
             surface_id: surface_id.into(),
@@ -80,17 +135,129 @@ impl ProxyPrincipal {
         }
     }
 
+    pub fn human(
+        principal_id: impl Into<String>,
+        label: impl Into<String>,
+        role: ProxyRole,
+        surface_id: impl Into<String>,
+        issued_at_ms: u64,
+    ) -> Self {
+        Self {
+            kind: PrincipalKind::Human,
+            ..Self::new(principal_id, label, role, surface_id, issued_at_ms)
+        }
+    }
+
+    pub fn personal_agent(
+        principal_id: impl Into<String>,
+        label: impl Into<String>,
+        on_behalf_of: impl Into<String>,
+        surface_id: impl Into<String>,
+        issued_at_ms: u64,
+    ) -> Self {
+        Self::new(principal_id, label, ProxyRole::Agent, surface_id, issued_at_ms)
+            .with_on_behalf_of(on_behalf_of)
+    }
+
+    pub fn service_agent(
+        principal_id: impl Into<String>,
+        label: impl Into<String>,
+        surface_id: impl Into<String>,
+        issued_at_ms: u64,
+    ) -> Self {
+        Self {
+            kind: PrincipalKind::ServiceAgent,
+            ..Self::new(principal_id, label, ProxyRole::Agent, surface_id, issued_at_ms)
+        }
+    }
+
+    pub fn with_kind(mut self, kind: PrincipalKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_avatar_hash(mut self, avatar_hash: impl Into<String>) -> Self {
+        let trimmed = avatar_hash.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.avatar_hash = Some(trimmed);
+        }
+        self
+    }
+
     pub fn with_palette_slot(mut self, slot: u8) -> Self {
         self.palette_slot = Some(slot);
         self
     }
 
-    pub fn with_on_behalf_of(mut self, parent_grant_id: impl Into<String>) -> Self {
-        let trimmed = parent_grant_id.into().trim().to_string();
+    /// Marks this principal as a `PersonalAgent` acting `on_behalf_of` `owner_principal_id`.
+    pub fn with_on_behalf_of(mut self, owner_principal_id: impl Into<String>) -> Self {
+        let trimmed = owner_principal_id.into().trim().to_string();
         if !trimmed.is_empty() {
             self.on_behalf_of = Some(trimmed);
+            if self.role == ProxyRole::Agent {
+                self.kind = PrincipalKind::PersonalAgent;
+            }
         }
         self
+    }
+
+    /// Enforces Omono-aligned `PrincipalKind` invariants:
+    /// - `PersonalAgent` MUST carry `on_behalf_of` and CANNOT hold `ProxyRole::Owner`.
+    /// - `ServiceAgent` MUST NOT carry `on_behalf_of` and CANNOT hold `ProxyRole::Owner`.
+    /// - `Human` CANNOT hold `ProxyRole::Agent`.
+    pub fn validate_invariants(&self) -> Result<(), ProxyIdentityError> {
+        if self.v != PROXY_IDENTITY_VERSION {
+            return Err(ProxyIdentityError::UnsupportedVersion(self.v));
+        }
+        if self.principal_id.trim().is_empty() {
+            return Err(ProxyIdentityError::EmptyPrincipalId);
+        }
+        if self.surface_id.trim().is_empty() {
+            return Err(ProxyIdentityError::EmptySurfaceId);
+        }
+        let has_obo = self
+            .on_behalf_of
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        match self.kind {
+            PrincipalKind::Human => {
+                if self.role == ProxyRole::Agent {
+                    return Err(ProxyIdentityError::InvalidPrincipalKind {
+                        kind: self.kind,
+                        reason: "human principal cannot carry agent role",
+                    });
+                }
+            }
+            PrincipalKind::PersonalAgent => {
+                if !has_obo {
+                    return Err(ProxyIdentityError::InvalidPrincipalKind {
+                        kind: self.kind,
+                        reason: "personal_agent must specify on_behalf_of",
+                    });
+                }
+                if self.role == ProxyRole::Owner {
+                    return Err(ProxyIdentityError::InvalidPrincipalKind {
+                        kind: self.kind,
+                        reason: "only human principals may hold owner role",
+                    });
+                }
+            }
+            PrincipalKind::ServiceAgent => {
+                if has_obo {
+                    return Err(ProxyIdentityError::InvalidPrincipalKind {
+                        kind: self.kind,
+                        reason: "service_agent must not specify on_behalf_of",
+                    });
+                }
+                if self.role == ProxyRole::Owner {
+                    return Err(ProxyIdentityError::InvalidPrincipalKind {
+                        kind: self.kind,
+                        reason: "only human principals may hold owner role",
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -108,6 +275,11 @@ pub enum ProxyIdentityError {
     EmptyPrincipalId,
     #[error("surface_id must not be empty")]
     EmptySurfaceId,
+    #[error("invalid principal kind {kind:?}: {reason}")]
+    InvalidPrincipalKind {
+        kind: PrincipalKind,
+        reason: &'static str,
+    },
     #[error("proxy identity signature mismatch")]
     SignatureMismatch,
     #[error("proxy identity surface mismatch: expected `{expected}`, got `{actual}`")]
@@ -178,15 +350,7 @@ pub fn sign_proxy_identity(
     secret: &NonEmptySecret,
     principal: &ProxyPrincipal,
 ) -> Result<String, ProxyIdentityError> {
-    if principal.v != PROXY_IDENTITY_VERSION {
-        return Err(ProxyIdentityError::UnsupportedVersion(principal.v));
-    }
-    if principal.principal_id.trim().is_empty() {
-        return Err(ProxyIdentityError::EmptyPrincipalId);
-    }
-    if principal.surface_id.trim().is_empty() {
-        return Err(ProxyIdentityError::EmptySurfaceId);
-    }
+    principal.validate_invariants()?;
     let json = serde_json::to_vec(principal).map_err(|_err| ProxyIdentityError::InvalidJson)?;
     let payload_b64 = base64url_encode(&json);
     let signing_input = format!("v1.{payload_b64}");
@@ -197,7 +361,7 @@ pub fn sign_proxy_identity(
 /// Verifies an inbound `X-Fourthplaces-Principal` header fail-closed.
 ///
 /// Checks the constant-time HMAC-SHA256 signature BEFORE parsing JSON, enforces schema version,
-/// optional surface binding, and `[now_ms - max_age_ms, now_ms + 5000ms]` replay bounds.
+/// `PrincipalKind` invariants, optional surface binding, and `[now_ms - max_age_ms, now_ms + 5000ms]` replay bounds.
 pub fn verify_proxy_identity(
     secret: &NonEmptySecret,
     header_value: &str,
@@ -225,15 +389,7 @@ pub fn verify_proxy_identity(
     let principal: ProxyPrincipal =
         serde_json::from_slice(&payload_bytes).map_err(|_err| ProxyIdentityError::InvalidJson)?;
 
-    if principal.v != PROXY_IDENTITY_VERSION {
-        return Err(ProxyIdentityError::UnsupportedVersion(principal.v));
-    }
-    if principal.principal_id.trim().is_empty() {
-        return Err(ProxyIdentityError::EmptyPrincipalId);
-    }
-    if principal.surface_id.trim().is_empty() {
-        return Err(ProxyIdentityError::EmptySurfaceId);
-    }
+    principal.validate_invariants()?;
     if let Some(expected_sid) = expected_surface_id {
         if principal.surface_id != expected_sid {
             return Err(ProxyIdentityError::SurfaceMismatch {
@@ -459,6 +615,55 @@ mod tests {
                 DEFAULT_PROXY_IDENTITY_MAX_AGE_MS,
             ),
             Err(ProxyIdentityError::FutureTimestamp { .. })
+        ));
+    }
+
+    #[test]
+    fn principal_kind_invariants_and_local_owner_canonicalization() {
+        let secret = test_secret("hub-launch-secret-0123456789abcdef");
+
+        assert!(is_local_owner_id("local"));
+        assert!(is_local_owner_id("p:local-owner"));
+        assert!(!is_local_owner_id("grant:g_alex"));
+        assert_eq!(canonicalize_principal_id("p:local-owner"), "local");
+        assert_eq!(canonicalize_principal_id("grant:g_alex"), "grant:g_alex");
+
+        // PersonalAgent with on_behalf_of succeeds.
+        let personal = ProxyPrincipal::personal_agent(
+            "agent:claude-1",
+            "Claude",
+            "grant:g_alex",
+            "surf_1",
+            1_000,
+        )
+        .with_avatar_hash("sha256:abc");
+        assert_eq!(personal.kind, PrincipalKind::PersonalAgent);
+        assert!(sign_proxy_identity(&secret, &personal).is_ok());
+
+        // PersonalAgent without on_behalf_of fails closed.
+        let bad_personal = ProxyPrincipal::new("agent:bad", "Bad", ProxyRole::Agent, "surf_1", 1_000)
+            .with_kind(PrincipalKind::PersonalAgent);
+        assert!(matches!(
+            sign_proxy_identity(&secret, &bad_personal),
+            Err(ProxyIdentityError::InvalidPrincipalKind {
+                kind: PrincipalKind::PersonalAgent,
+                ..
+            })
+        ));
+
+        // ServiceAgent cannot carry on_behalf_of or Owner role.
+        let service = ProxyPrincipal::service_agent("agent:scout", "Scout", "surf_1", 1_000);
+        assert_eq!(service.kind, PrincipalKind::ServiceAgent);
+        assert!(sign_proxy_identity(&secret, &service).is_ok());
+
+        let bad_owner_agent = ProxyPrincipal::new("agent:bad2", "Bad2", ProxyRole::Owner, "surf_1", 1_000)
+            .with_kind(PrincipalKind::ServiceAgent);
+        assert!(matches!(
+            sign_proxy_identity(&secret, &bad_owner_agent),
+            Err(ProxyIdentityError::InvalidPrincipalKind {
+                kind: PrincipalKind::ServiceAgent,
+                ..
+            })
         ));
     }
 }
