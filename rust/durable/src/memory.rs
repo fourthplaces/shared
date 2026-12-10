@@ -1,5 +1,5 @@
 use crate::{
-    journal::Entry, store::*, Error, Failure, FailureClass, Key, Outcome, Receipt, Status,
+    journal::Entry, store::*, Error, Failure, Key, Outcome, Receipt, Status,
 };
 use async_trait::async_trait;
 use clock::{Clock, Stopwatch};
@@ -55,6 +55,7 @@ struct Delivery {
     event: Uuid,
     route: Route,
     phase: Phase,
+    available_at: Option<Duration>,
     attempts: u32,
     history: u64,
     failure: Option<Failure>,
@@ -139,6 +140,7 @@ fn add_event(
                 event: id,
                 route,
                 phase,
+                available_at: None,
                 attempts: 0,
                 history: 0,
                 failure: None,
@@ -282,8 +284,9 @@ impl Backend for Memory {
     }
     async fn claim(&self, build: &str) -> Result<Option<Claim>, Error> {
         let mut s = self.lock()?;
+        let now = self.1.elapsed();
         let expired: Vec<_> = s.running.iter().filter(|id| {
-            s.deliveries.get(id).is_some_and(|d| s.events.get(&d.event).is_some_and(|e| e.build == build) && matches!(d.phase, Phase::Running { until, .. } if until <= self.1.elapsed()))
+            s.deliveries.get(id).is_some_and(|d| s.events.get(&d.event).is_some_and(|e| e.build == build) && matches!(d.phase, Phase::Running { until, .. } if until <= now))
         }).copied().collect();
         for id in expired {
             let d = s
@@ -302,13 +305,19 @@ impl Backend for Memory {
                 .get_mut(&id)
                 .ok_or_else(|| invariant("missing expired delivery"))?;
             let can_retry = d.attempts < d.route.max_attempts
-                && d.failure
-                    .as_ref()
-                    .is_none_or(|f| f.class == FailureClass::Retryable);
+                && d.failure.as_ref().is_none_or(|f| f.class.is_retryable());
             if can_retry {
+                d.available_at = d
+                    .failure
+                    .as_ref()
+                    .and_then(|f| f.class.retry_delay())
+                    .filter(|delay| !delay.is_zero())
+                    .map(|delay| now.saturating_add(delay));
+                d.failure = None;
                 d.phase = Phase::Ready;
                 s.ready.push_back(id);
             } else {
+                d.available_at = None;
                 d.phase = Phase::BodyDone;
                 d.body_failed = true;
                 if let Some(event) = finish_delivery(&mut s, id)? {
@@ -330,7 +339,7 @@ impl Backend for Memory {
                 .events
                 .get(&d.event)
                 .ok_or_else(|| invariant("missing queued event"))?;
-            if e.build != build {
+            if e.build != build || d.available_at.is_some_and(|at| at > now) {
                 s.ready.push_back(id);
                 continue;
             }
@@ -364,9 +373,10 @@ impl Backend for Memory {
             d.attempts += 1;
             d.history = seq;
             d.failure = None;
+            d.available_at = None;
             d.phase = Phase::Running {
                 token,
-                until: self.1.elapsed() + Duration::from_secs(LEASE_SECONDS as u64),
+                until: now + Duration::from_secs(LEASE_SECONDS as u64),
             };
             let number = d.attempts;
             s.history.entry(key).or_default().insert(
@@ -493,19 +503,21 @@ impl Backend for Memory {
             },
         )?;
         s.running.remove(&claim.delivery);
+        let now = self.1.elapsed();
         let d = s
             .deliveries
             .get_mut(&claim.delivery)
             .ok_or(Error::LostOwnership)?;
-        if result
-            .as_ref()
-            .err()
-            .is_some_and(|f| f.class == FailureClass::Retryable)
-            && d.attempts < d.route.max_attempts
+        if let Some(delay) = (d.attempts < d.route.max_attempts)
+            .then(|| result.as_ref().err().and_then(|f| f.class.retry_delay()))
+            .flatten()
         {
+            d.available_at = (!delay.is_zero()).then(|| now.saturating_add(delay));
+            d.failure = None;
             d.phase = Phase::Ready;
             s.ready.push_back(claim.delivery);
         } else {
+            d.available_at = None;
             d.body_failed = result.is_err();
             d.phase = Phase::BodyDone;
             if let Some(event) = finish_delivery(&mut s, claim.delivery)? {

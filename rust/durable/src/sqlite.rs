@@ -1,5 +1,5 @@
 use crate::{
-    journal::Entry, store::*, Error, EventId, Failure, FailureClass, Key, Outcome, Receipt, Status,
+    journal::Entry, store::*, Error, EventId, Failure, Key, Outcome, Receipt, Status,
 };
 use async_trait::async_trait;
 use clock::Clock;
@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS durable_delivery (
     state TEXT NOT NULL CHECK (state IN ('waiting', 'ready', 'running', 'body_done', 'finished')),
     token TEXT,
     lease_until_ms INTEGER,
+    available_at_ms INTEGER,
     failure TEXT,
     children INTEGER NOT NULL DEFAULT 0 CHECK (children >= 0),
     child_failed INTEGER NOT NULL DEFAULT 0,
@@ -91,6 +92,18 @@ pub fn migrate_sqlite(conn: &Connection) -> Result<(), Error> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA)?;
+    let has_available_at: bool = conn
+        .prepare("PRAGMA table_info(durable_delivery)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|col| col == "available_at_ms");
+    if !has_available_at {
+        conn.execute(
+            "ALTER TABLE durable_delivery ADD COLUMN available_at_ms INTEGER",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -563,21 +576,24 @@ impl Backend for Sqlite {
                     params![token_raw, outcome_str, now_ms],
                 )?;
                 let can_retry = attempts < max_attempts
-                    && failure
-                        .as_ref()
-                        .is_none_or(|f| f.class == FailureClass::Retryable);
+                    && failure.as_ref().is_none_or(|f| f.class.is_retryable());
                 if can_retry {
                     let order = next_queue_order(tx)?;
+                    let available_at_ms: Option<i64> = failure
+                        .as_ref()
+                        .and_then(|f| f.class.retry_delay())
+                        .filter(|d| !d.is_zero())
+                        .map(|d| now_ms.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
                     tx.execute(
                         "UPDATE durable_delivery
-                         SET state = 'ready', token = NULL, lease_until_ms = NULL, queue_order = ?2
+                         SET state = 'ready', token = NULL, lease_until_ms = NULL, failure = NULL, available_at_ms = ?3, queue_order = ?2
                          WHERE id = ?1",
-                        params![delivery_raw, order],
+                        params![delivery_raw, order, available_at_ms],
                     )?;
                 } else {
                     tx.execute(
                         "UPDATE durable_delivery
-                         SET state = 'body_done', body_failed = 1, token = NULL, lease_until_ms = NULL
+                         SET state = 'body_done', body_failed = 1, token = NULL, lease_until_ms = NULL, available_at_ms = NULL
                          WHERE id = ?1",
                         params![delivery_raw],
                     )?;
@@ -587,16 +603,16 @@ impl Backend for Sqlite {
                 }
             }
 
-            // 2. Claim the earliest ready delivery for this deployment.
+            // 2. Claim the earliest ready delivery for this deployment whose backoff has elapsed.
             let next: Option<(String, String, i64, i64, String, String, String, Option<i64>)> = tx
                 .query_row(
                     "SELECT d.id, d.handler, d.completion, d.attempts, e.root_key, e.name, e.payload, e.prerequisite_failed
                      FROM durable_delivery d
                      JOIN durable_event e ON e.id = d.event
-                     WHERE d.state = 'ready' AND e.deployment = ?1
+                     WHERE d.state = 'ready' AND (d.available_at_ms IS NULL OR d.available_at_ms <= ?2) AND e.deployment = ?1
                      ORDER BY d.queue_order ASC
                      LIMIT 1",
-                    params![build],
+                    params![build, now_ms],
                     |r| {
                         Ok((
                             r.get(0)?,
@@ -642,7 +658,7 @@ impl Backend for Sqlite {
             let running_str = serde_json::to_string(&AttemptOutcome::Running)?;
             tx.execute(
                 "UPDATE durable_delivery
-                 SET state = 'running', token = ?2, lease_until_ms = ?3, attempts = ?4, failure = NULL
+                 SET state = 'running', token = ?2, lease_until_ms = ?3, available_at_ms = NULL, attempts = ?4, failure = NULL
                  WHERE id = ?1",
                 params![delivery_raw, token.to_string(), until_ms, next_attempt],
             )?;
@@ -858,24 +874,25 @@ impl Backend for Sqlite {
                 "UPDATE durable_attempt SET outcome = ?2, ended_at_ms = ?3 WHERE token = ?1",
                 params![claim.token.to_string(), outcome_str, now_ms],
             )?;
-            if result
-                .as_ref()
-                .err()
-                .is_some_and(|f| f.class == FailureClass::Retryable)
-                && d.attempts < d.max_attempts
+            if let Some(delay) = (d.attempts < d.max_attempts)
+                .then(|| result.as_ref().err().and_then(|f| f.class.retry_delay()))
+                .flatten()
             {
                 let order = next_queue_order(tx)?;
+                let available_at_ms: Option<i64> = (!delay.is_zero()).then(|| {
+                    now_ms.saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
+                });
                 tx.execute(
                     "UPDATE durable_delivery
-                     SET state = 'ready', token = NULL, lease_until_ms = NULL, queue_order = ?2
+                     SET state = 'ready', token = NULL, lease_until_ms = NULL, failure = NULL, available_at_ms = ?3, queue_order = ?2
                      WHERE id = ?1",
-                    params![claim.delivery.to_string(), order],
+                    params![claim.delivery.to_string(), order, available_at_ms],
                 )?;
             } else {
                 let body_failed = i64::from(result.is_err());
                 tx.execute(
                     "UPDATE durable_delivery
-                     SET state = 'body_done', token = NULL, lease_until_ms = NULL, body_failed = ?2
+                     SET state = 'body_done', token = NULL, lease_until_ms = NULL, available_at_ms = NULL, body_failed = ?2
                      WHERE id = ?1",
                     params![claim.delivery.to_string(), body_failed],
                 )?;
@@ -1286,6 +1303,111 @@ mod tests {
                 .any(|line| line.contains("durable_delivery_queue_order_all")),
             "expected O(1) covering index lookup on durable_delivery_queue_order_all, got plan: {plans:?}"
         );
+        Ok(())
+    }
+
+    async fn assert_retry_after_backoff(
+        store: Store,
+        handle: &clock::ClockControl,
+    ) -> Result<(), Error> {
+        let backend = store.backend();
+        let route = Route {
+            event: "work".to_owned(),
+            handler: "handle_work".to_owned(),
+            completion: false,
+            max_attempts: 3,
+        };
+        backend.register("v1", &[route]).await?;
+
+        let k1 = Key::new();
+        let k2 = Key::new();
+        backend
+            .admit("v1", k1, "work", serde_json::json!({"id": 1}))
+            .await?;
+        backend
+            .admit("v1", k2, "work", serde_json::json!({"id": 2}))
+            .await?;
+
+        // Claim k1 and fail with RetryAfter(5s): k1 must not be re-claimed until clock advances 5s,
+        // while k2 remains immediately claimable (worker slot yielded).
+        let c1 = backend
+            .claim("v1")
+            .await?
+            .ok_or_else(|| Error::Invariant("expected claim for k1".into()))?;
+        assert_eq!(c1.payload.get("id").and_then(Value::as_i64), Some(1));
+        backend
+            .finish(&c1, Err(Failure::retry_after(Duration::from_secs(5), "busy")), 0)
+            .await?;
+
+        let c2 = backend
+            .claim("v1")
+            .await?
+            .ok_or_else(|| Error::Invariant("expected claim for k2 while k1 backs off".into()))?;
+        assert_eq!(c2.payload.get("id").and_then(Value::as_i64), Some(2));
+        backend.finish(&c2, Ok(()), 0).await?;
+
+        assert!(
+            backend.claim("v1").await?.is_none(),
+            "k1 must stay unclaimable before backoff elapses"
+        );
+        handle.advance(Duration::from_secs(4));
+        assert!(
+            backend.claim("v1").await?.is_none(),
+            "k1 must still stay unclaimable at 4s < 5s"
+        );
+        handle.advance(Duration::from_secs(1));
+        let c1_retry = backend
+            .claim("v1")
+            .await?
+            .ok_or_else(|| Error::Invariant("expected k1 claimable once 5s elapses".into()))?;
+        assert_eq!(c1_retry.payload.get("id").and_then(Value::as_i64), Some(1));
+        backend.finish(&c1_retry, Ok(()), 0).await?;
+        assert_eq!(backend.status(k1).await?, Status::Settled(Outcome::Succeeded));
+        assert_eq!(backend.status(k2).await?, Status::Settled(Outcome::Succeeded));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_after_defers_claim_and_yields_slot_in_memory_and_sqlite() -> Result<(), Error> {
+        let (mem_clock, mem_handle) = Clock::manual(clock::Time::UNIX_EPOCH);
+        assert_retry_after_backoff(crate::memory_store(mem_clock), &mem_handle).await?;
+
+        let (sql_clock, sql_handle) = Clock::manual(clock::Time::UNIX_EPOCH);
+        let sql_store = sqlite_store_from_connection(Connection::open_in_memory()?, sql_clock)?;
+        assert_retry_after_backoff(sql_store, &sql_handle).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_sqlite_adds_available_at_ms_to_existing_table() -> Result<(), Error> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE durable_delivery (
+                id TEXT PRIMARY KEY,
+                queue_order INTEGER NOT NULL,
+                event TEXT NOT NULL,
+                handler TEXT NOT NULL,
+                completion INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL,
+                token TEXT,
+                lease_until_ms INTEGER,
+                failure TEXT,
+                children INTEGER NOT NULL DEFAULT 0,
+                child_failed INTEGER NOT NULL DEFAULT 0,
+                body_failed INTEGER NOT NULL DEFAULT 0,
+                journal_length INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        migrate_sqlite(&conn)?;
+        // Second call must stay idempotent.
+        migrate_sqlite(&conn)?;
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(durable_delivery)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(cols.iter().any(|c| c == "available_at_ms"));
         Ok(())
     }
 }
