@@ -1,6 +1,6 @@
 use crate::{
     context::Execution, engine::Engine, journal::Entry, store::*, Error, Event, EventId, Failure,
-    FailureClass, Key, Outcome, Receipt, Status,
+    Key, Outcome, Receipt, Status,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -18,6 +18,7 @@ pub fn pg_store(pool: PgPool) -> Store {
 pub async fn migrate(pool: &PgPool) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     sqlx::Executor::execute(&mut *tx, include_str!("../migrations/0001_baseline.sql")).await?;
+    sqlx::Executor::execute(&mut *tx, include_str!("../migrations/0002_available_at.sql")).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -46,7 +47,7 @@ const CURRENT: &str = "SELECT d.event,d.token,d.state,d.lease_until,d.failure,d.
 const CHECK_AUTHORITY: &str =
     "SELECT token,state,lease_until,failure FROM durable.delivery WHERE id=$1 FOR KEY SHARE";
 
-const CLAIM: &str = "SELECT d.id,d.event,d.handler,d.completion,d.attempts,d.max_attempts,d.state,d.token,d.failure,e.name,e.payload,e.root_key,e.prerequisite_failed FROM durable.delivery d JOIN durable.event e ON e.id=d.event WHERE e.deployment=$1 AND (d.state='ready' OR (d.state='running' AND d.lease_until<=clock_timestamp())) ORDER BY d.queue_order FOR UPDATE OF d SKIP LOCKED LIMIT 1";
+const CLAIM: &str = "SELECT d.id,d.event,d.handler,d.completion,d.attempts,d.max_attempts,d.state,d.token,d.failure,e.name,e.payload,e.root_key,e.prerequisite_failed FROM durable.delivery d JOIN durable.event e ON e.id=d.event WHERE e.deployment=$1 AND ((d.state='ready' AND (d.available_at IS NULL OR d.available_at<=clock_timestamp())) OR (d.state='running' AND d.lease_until<=clock_timestamp())) ORDER BY d.queue_order FOR UPDATE OF d SKIP LOCKED LIMIT 1";
 const EVENT_LOCK: &str = "SELECT parent,ordinary_pending,completion_pending,prerequisite_failed,failed,settled FROM durable.event WHERE id=$1 FOR UPDATE";
 const DELIVERY_FINISH: &str = "UPDATE durable.delivery SET state='finished' WHERE id=$1 AND state='body_done' AND children=0 RETURNING event,completion,(body_failed OR child_failed) AS failed";
 const EVENT_DECREMENT: &str = "UPDATE durable.event SET ordinary_pending=ordinary_pending-CASE WHEN $2 THEN 0 ELSE 1 END,completion_pending=completion_pending-CASE WHEN $2 THEN 1 ELSE 0 END,failed=failed OR $3 WHERE id=$1";
@@ -325,7 +326,7 @@ async fn lease_delivery(
     } else {
         Outcome::Succeeded
     };
-    sqlx::query("UPDATE durable.delivery SET state='running',token=$2,lease_until=clock_timestamp()+make_interval(secs=>$3),attempts=attempts+1,failure=NULL WHERE id=$1")
+    sqlx::query("UPDATE durable.delivery SET state='running',token=$2,lease_until=clock_timestamp()+make_interval(secs=>$3),available_at=NULL,attempts=attempts+1,failure=NULL WHERE id=$1")
         .bind(id).bind(token).bind(LEASE_SECONDS as f64).execute(&mut **tx).await?;
     sqlx::query("INSERT INTO durable.attempt(delivery,root_key,token,number,outcome) VALUES($1,$2,$3,$4,$5)")
         .bind(id).bind(root_key).bind(token).bind(attempts + 1).bind(Json(AttemptOutcome::Running)).execute(&mut **tx).await?;
@@ -390,13 +391,23 @@ async fn claim_work(
             )
             .await?;
             if attempts >= max_attempts
-                || failed.is_some_and(|f| f.class == FailureClass::Permanent)
+                || failed.as_ref().is_some_and(|f| !f.class.is_retryable())
             {
-                sqlx::query("UPDATE durable.delivery SET state='body_done',body_failed=true,token=NULL,lease_until=NULL WHERE id=$1")
+                sqlx::query("UPDATE durable.delivery SET state='body_done',body_failed=true,token=NULL,lease_until=NULL,available_at=NULL WHERE id=$1")
                     .bind(id).execute(&mut *tx).await?;
                 if let Some(event) = finish_delivery(&mut tx, id).await? {
                     propagate(&mut tx, event).await?;
                 }
+                tx.commit().await?;
+                return Ok(None);
+            }
+            if let Some(delay) = failed
+                .as_ref()
+                .and_then(|f| f.class.retry_delay())
+                .filter(|d| !d.is_zero())
+            {
+                sqlx::query("UPDATE durable.delivery SET state='ready',token=NULL,lease_until=NULL,failure=NULL,available_at=clock_timestamp()+make_interval(secs=>$2) WHERE id=$1")
+                    .bind(id).bind(delay.as_secs_f64()).execute(&mut *tx).await?;
                 tx.commit().await?;
                 return Ok(None);
             }
@@ -589,13 +600,26 @@ impl Backend for Postgres {
             },
         )
         .await?;
-        let retry = result
-            .as_ref()
-            .err()
-            .is_some_and(|f| f.class == FailureClass::Retryable)
-            && row.try_get::<i64, _>("attempts")? < row.try_get::<i64, _>("max_attempts")?;
-        sqlx::query("UPDATE durable.delivery SET state=$2,token=NULL,lease_until=NULL,body_failed=$3 WHERE id=$1")
-            .bind(claim.delivery).bind(if retry {"ready"}else{"body_done"}).bind(result.is_err()).execute(&mut *tx).await?;
+        let attempts = row.try_get::<i64, _>("attempts")?;
+        let max_attempts = row.try_get::<i64, _>("max_attempts")?;
+        let retry_delay = if attempts < max_attempts {
+            result.as_ref().err().and_then(|f| f.class.retry_delay())
+        } else {
+            None
+        };
+        let retry = retry_delay.is_some();
+        let delay_secs = retry_delay.map_or(0.0, |d| d.as_secs_f64());
+        sqlx::query(
+            "UPDATE durable.delivery SET state=$2,token=NULL,lease_until=NULL,failure=NULL,body_failed=$3,\
+             available_at=CASE WHEN $4 > 0 THEN clock_timestamp()+make_interval(secs=>$4) ELSE NULL END \
+             WHERE id=$1",
+        )
+        .bind(claim.delivery)
+        .bind(if retry { "ready" } else { "body_done" })
+        .bind(result.is_err())
+        .bind(delay_secs)
+        .execute(&mut *tx)
+        .await?;
         if !retry {
             if let Some(event) = finish_delivery(&mut tx, claim.delivery).await? {
                 propagate(&mut tx, event).await?;
