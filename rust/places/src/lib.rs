@@ -195,9 +195,11 @@ impl Places {
                 .await?;
         }
 
-        // One-time backfill: replay every cached geocode response into the new known_area table.
-        // This runs only when known_area is freshly created so a re-start never re-indexes.
-        if !known_area_existed {
+        // One-time backfill: replay every cached geocode response into `known_area` and
+        // `known_area_parent` whenever either table is freshly created (so upgrading an
+        // existing DB that already had `known_area` also populates `known_area_parent` for
+        // lookup_cache-only areas). Re-starts with both tables ready skip the replay.
+        if !known_area_existed || !area_parent_ready {
             let cache_rows: Vec<(String, String)> =
                 sqlx::query_as("SELECT key, body FROM places.lookup_cache ORDER BY key")
                     .fetch_all(&mut *tx)

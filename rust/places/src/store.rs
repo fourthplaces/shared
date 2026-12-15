@@ -406,28 +406,41 @@ pub(crate) async fn resolve_ancestors_on(
     provider: &str,
     feature_id: &str,
 ) -> Result<Vec<KnownArea>, FindFailed> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT kp.level, kp.provider, kp.feature_id, kp.name, kp.qualified \
-         FROM places.known_area_parent rel \
-         JOIN places.known_area kp \
-           ON kp.provider = rel.provider \
-          AND kp.feature_id = rel.parent_feature_id \
-         WHERE rel.provider = $1 \
-           AND rel.child_feature_id = $2 \
-         ORDER BY CASE kp.level \
-             WHEN 'city' THEN 0 \
-             WHEN 'district' THEN 1 \
-             WHEN 'region' THEN 2 \
-             WHEN 'country' THEN 3 \
-             ELSE 4 \
-         END, kp.feature_id",
+    let rows: Vec<(String, String, String, String, String, i32)> = sqlx::query_as(
+        "WITH RECURSIVE anc(feature_id, depth, path) AS ( \
+             SELECT rel.parent_feature_id, 1, ARRAY[$2::text, rel.parent_feature_id] \
+               FROM places.known_area_parent rel \
+              WHERE rel.provider = $1 \
+                AND rel.child_feature_id = $2 \
+             UNION ALL \
+             SELECT rel.parent_feature_id, a.depth + 1, a.path || rel.parent_feature_id \
+               FROM anc a \
+               JOIN places.known_area_parent rel \
+                 ON rel.provider = $1 \
+                AND rel.child_feature_id = a.feature_id \
+              WHERE a.depth < 4 \
+                AND NOT (rel.parent_feature_id = ANY(a.path)) \
+         ) \
+         SELECT DISTINCT kp.level, kp.provider, kp.feature_id, kp.name, kp.qualified, \
+                CASE kp.level \
+                    WHEN 'city' THEN 0 \
+                    WHEN 'district' THEN 1 \
+                    WHEN 'region' THEN 2 \
+                    WHEN 'country' THEN 3 \
+                    ELSE 4 \
+                END AS level_rank \
+           FROM anc a \
+           JOIN places.known_area kp \
+             ON kp.provider = $1 \
+            AND kp.feature_id = a.feature_id \
+          ORDER BY level_rank, kp.feature_id",
     )
     .bind(provider)
     .bind(feature_id)
     .fetch_all(&mut *on)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (level_str, provider, feature_id, name, qualified) in rows {
+    for (level_str, provider, feature_id, name, qualified, _rank) in rows {
         let level = AreaLevel::from_str(&level_str).ok_or_else(|| {
             FindFailed(sqlx::Error::ColumnDecode {
                 index: "level".into(),

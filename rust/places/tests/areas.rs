@@ -232,4 +232,25 @@ async fn resolve_ancestors_returns_ordered_ancestors_including_multi_county_citi
         .await
         .expect("country ancestors");
     assert!(country_ancestors.is_empty());
+
+    // Multi-hop transitive ancestry across separate saves:
+    // Save 1 records only city -> district; Save 2 records district -> region -> country.
+    let hop_a = r#"{"type":"FeatureCollection","features":[{"geometry":{"type":"Point","coordinates":[-122.41,37.77]},"properties":{"mapbox_id":"address.hop-1","feature_type":"address","name":"hop-1","context":{"place":{"mapbox_id":"place.hop-city","name":"Hop City"},"district":{"mapbox_id":"district.hop-county","name":"Hop County"}}}}]}"#;
+    let hop_b = r#"{"type":"FeatureCollection","features":[{"geometry":{"type":"Point","coordinates":[-122.42,37.78]},"properties":{"mapbox_id":"address.hop-2","feature_type":"address","name":"hop-2","context":{"district":{"mapbox_id":"district.hop-county","name":"Hop County"},"region":{"mapbox_id":"region.hop-state","name":"Hop State"},"country":{"mapbox_id":"country.hop-nation","name":"Hop Nation"}}}}]}"#;
+    save(&places, hop_a).await;
+    save(&places, hop_b).await;
+
+    let hop_ancestors = places
+        .resolve_ancestors("mapbox", "place.hop-city")
+        .await
+        .expect("transitive ancestors");
+    let hop_ids: Vec<&str> = hop_ancestors.iter().map(|a| a.feature_id.as_str()).collect();
+    assert_eq!(
+        hop_ids,
+        vec![
+            "district.hop-county",
+            "region.hop-state",
+            "country.hop-nation",
+        ]
+    );
 }
