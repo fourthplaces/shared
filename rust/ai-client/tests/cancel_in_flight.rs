@@ -153,8 +153,9 @@ async fn cancel_in_flight_aborts_immediately_settles_unknown_and_skips_fallback(
         1,
         "must record the 1 in-flight attempt and never invoke the fallback model"
     );
-    let receipt = err.receipts[0];
-    let charge = ledger.cost_of(&[receipt.id()]).await.unwrap()[0];
+    let receipt = err.receipts.first().copied().expect("one receipt");
+    let costs = ledger.cost_of(&[receipt.id()]).await.unwrap();
+    let charge = costs.first().copied().flatten();
     assert!(
         matches!(charge, Some(Charge::Unknown { .. })),
         "in-flight cancel must settle Unknown (never $0), got {charge:?}"
@@ -221,8 +222,9 @@ async fn panicking_cancel_check_in_flight_preserves_receipt_and_observer_event()
         1,
         "must preserve the booked paid_ref receipt instead of dropping it"
     );
-    let receipt = err.receipts[0];
-    let charge = ledger.cost_of(&[receipt.id()]).await.unwrap()[0];
+    let receipt = err.receipts.first().copied().expect("one receipt");
+    let costs = ledger.cost_of(&[receipt.id()]).await.unwrap();
+    let charge = costs.first().copied().flatten();
     assert!(
         matches!(charge, Some(Charge::Unknown { .. })),
         "must settle Unknown, got {charge:?}"
