@@ -54,7 +54,7 @@ pub use check::{Check, Choices, Record};
 pub use client::{AiClient, Keys};
 pub use embed::Vectors;
 pub use layout::as_written;
-pub use models::{Embedding, GiveUp, Maker, Model, Rates, HAIKU_5_5, LUNA, MERCURY_2_5, SONNET_5_5, TEXT_EMBEDDING_3_SMALL, UNIVERSAL_2, UNIVERSAL_3_5_PRO};
+pub use models::{Embedding, GiveUp, Maker, Model, Rates, HAIKU_5_5, LUNA, MERCURY_2_5, SOLAR_MINI_4_5, SONNET_5_5, TEXT_EMBEDDING_3_SMALL, UNIVERSAL_2, UNIVERSAL_3_5_PRO};
 pub use picture::{ImageFormat, Picture};
 pub use prompt::{Asked, Prompt, QuoteRefused, SameMaker};
 pub use tool::{SchemaRefused, Tool, ToolArguments, ToolDefinition, ToolFailed, ValidArguments};

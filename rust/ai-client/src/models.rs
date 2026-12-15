@@ -27,6 +27,7 @@ impl Vendor {
 /// Part of a model's Display. A higher level only with a measured reason (design 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Reasoning {
+    None,
     Minimal,
     Low,
     NotApplicable,
@@ -36,6 +37,7 @@ impl Reasoning {
     /// The word OpenRouter's `reasoning.effort` takes; `None` for a model that has no such setting.
     pub(crate) fn effort(self) -> Option<&'static str> {
         match self {
+            Reasoning::None => Some("none"),
             Reasoning::Minimal => Some("minimal"),
             Reasoning::Low => Some("low"),
             Reasoning::NotApplicable => None,
@@ -211,6 +213,7 @@ pub enum Maker {
     Anthropic,
     Inception,
     OpenAi,
+    Upstage,
     AssemblyAi,
     TypeSafe,
     /// A fixed answer the owner wrote (the private row `decide` reports): no model made it, so it shares a maker with nothing.
@@ -223,6 +226,7 @@ impl fmt::Display for Maker {
             Maker::Anthropic => "anthropic",
             Maker::Inception => "inception",
             Maker::OpenAi => "openai",
+            Maker::Upstage => "upstage",
             Maker::AssemblyAi => "assemblyai",
             Maker::TypeSafe => "typesafe",
             Maker::NoModel => "no model",
@@ -411,6 +415,25 @@ pub const SONNET_5_5: Model = Model {
     sight: Sight::Pictures,
 };
 
+/// Solar Mini 4.5 (`upstage/solar-mini-4-5`) through OpenRouter: single first-party Upstage endpoint for
+/// fast, low-cost structured pair judgments (`same_claim` and `opposes`, 20x cheaper than `HAIKU_5_5`).
+// standard: https://openrouter.ai/api/v1/models/upstage/solar-mini-4-5/endpoints, read 2026-12-14.
+// Single route (Upstage): $0.01 in / $0.04 out per Mtok, 524,288 context, text-only (`Sight::None`).
+// Evaluated 2026-12-15 (docs/audits/2026-12-15-sub-luna-model-bakeoff.md): beat `HAIKU_5_5` on both
+// `gpt-6.2-sol` (13-11) and `claude-opus-5.5` (13-12) across 300 stratified pairs (Track A4), then ran
+// 1,915 live calls in Track B E2E for $0.0155 with 0 fallbacks and 0 declines.
+pub const SOLAR_MINI_4_5: Model = Model {
+    vendor: Vendor::OpenRouter,
+    maker: Maker::Upstage,
+    slug: "upstage/solar-mini-4-5",
+    reported_as: &["upstage/solar-mini-4-5"],
+    reasoning: Reasoning::None,
+    context: Context::Tokens(524_288),
+    give_up: GiveUp::measured(10, "600 Track A4 comparison calls on Upstage (2026-12-15): p50 0.67 s, p95 2.14 s, 0 failures; plus 1,915 live Track B E2E calls with 0 fallbacks"),
+    billing: Billing::Metered(&Rates::new(10_000, 40_000)),
+    sight: Sight::None,
+};
+
 /// A model that turns text into a vector, and only that. Its own type, with no public way to read the `Model` inside, so an embedding model cannot be put in a
 /// `Prompt` (it would be asked to write JSON and fail after the hold was booked) and a writing model cannot be handed to `embed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -528,7 +551,7 @@ mod tests {
     use super::*;
 
     const WRITERS: [Model; 3] = [MERCURY_2_5, LUNA, HAIKU_5_5];
-    const ON_OPENROUTER: [Model; 4] = [MERCURY_2_5, LUNA, HAIKU_5_5, SONNET_5_5];
+    const ON_OPENROUTER: [Model; 5] = [MERCURY_2_5, LUNA, HAIKU_5_5, SONNET_5_5, SOLAR_MINI_4_5];
 
     /// The maker is typed data, so a const written with the wrong one would turn independence off with no sign. Every OpenRouter slug names its
     /// maker before the slash; this holds the typed field to it.
@@ -540,6 +563,7 @@ mod tests {
                 Maker::Anthropic => "anthropic",
                 Maker::Inception => "inception",
                 Maker::OpenAi => "openai",
+                Maker::Upstage => "upstage",
                 other => panic!("{} is on OpenRouter and its maker {other} has no prefix there", model.slug()),
             };
             assert_eq!(named, expected, "{} carries the wrong maker", model.slug());

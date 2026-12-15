@@ -369,10 +369,23 @@ fn read_usage(usage: Option<&Value>) -> Option<Usage> {
 }
 
 /// OpenRouter reports the real cost of each call in `usage.cost` (P3, 2026-10-06), and that is what budget books.
+/// When a request is routed through a BYOK provider key (`usage.is_byok: true`), OpenRouter reports `usage.cost: 0`
+/// and places the actual upstream charge in `usage.cost_details.upstream_inference_cost`.
 /// A missing figure is `unknown` and so is a stated zero: a zero is only ever `free()`, and nothing here can prove
 /// "no charge" from a number, so the hold stays counted instead of the money going invisible.
 fn real_cost(usage: Option<&Value>) -> Bill {
-    let stated = usage.and_then(|u| u.get("cost")).and_then(Value::as_f64).and_then(dollars_to_micro);
+    let cost_opt = usage.and_then(|u| {
+        let is_byok = u.get("is_byok").and_then(Value::as_bool).unwrap_or(false);
+        if is_byok {
+            u.get("cost_details")
+                .and_then(|d| d.get("upstream_inference_cost"))
+                .and_then(Value::as_f64)
+                .or_else(|| u.get("cost").and_then(Value::as_f64))
+        } else {
+            u.get("cost").and_then(Value::as_f64)
+        }
+    });
+    let stated = cost_opt.and_then(dollars_to_micro);
     match stated.map(Usd::from_micro_usd) {
         Some(Ok(usd)) if usd != Usd::ZERO => Bill::stated(usd),
         _ => Bill::unknown(),
@@ -476,5 +489,19 @@ mod embed_tests {
         assert!(TEXT_EMBEDDING_3_SMALL.model().reported_as(served), "a real, good reply must not be refused as another model");
         assert_eq!(reply.usage, Some(Usage { input_tokens: 6, output_tokens: 0 }));
         assert_eq!(reply.vectors.len(), 1);
+    }
+
+    #[test]
+    fn byok_reply_reads_upstream_inference_cost_instead_of_zero() {
+        let byok = serde_json::json!({
+            "cost": 0.0,
+            "is_byok": true,
+            "cost_details": { "upstream_inference_cost": 0.00021 }
+        });
+        assert_eq!(real_cost(Some(&byok)), Bill::stated(Usd::from_micro_usd(210).expect("usd")));
+        let byok_missing = serde_json::json!({ "cost": 0.0, "is_byok": true });
+        assert_eq!(real_cost(Some(&byok_missing)), Bill::unknown());
+        let non_byok_zero = serde_json::json!({ "cost": 0.0, "is_byok": false });
+        assert_eq!(real_cost(Some(&non_byok_zero)), Bill::unknown());
     }
 }
