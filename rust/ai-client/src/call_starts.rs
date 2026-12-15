@@ -181,6 +181,14 @@ impl CallStarts {
                     Poll::Ready(Step::Closed)
                 } else if any_paused {
                     Poll::Ready(Step::Wait)
+                } else if rxs.len() > 1
+                    && rxs[..rxs.len() - 1]
+                        .iter()
+                        .any(|rx| rx.has_changed().unwrap_or(true))
+                {
+                    // An earlier level changed while we were scanning ancestors; retry so we only
+                    // admit when every level in the chain was simultaneously `Open`.
+                    Poll::Ready(Step::Retry)
                 } else {
                     Poll::Ready(Step::FirstPoll(future.as_mut().poll(cx)))
                 }
@@ -188,6 +196,7 @@ impl CallStarts {
             .await;
 
             match step {
+                Step::Retry => continue,
                 Step::Closed => return None,
                 // Future completed on its first poll.
                 Step::FirstPoll(Poll::Ready(v)) => return Some(v),
@@ -232,6 +241,7 @@ async fn wait_any_changed<C: Future<Output = ()>>(
 }
 
 enum Step<T> {
+    Retry,
     Wait,
     Closed,
     FirstPoll(Poll<T>),
