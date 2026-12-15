@@ -4,20 +4,32 @@
 //! delegates to [`budget::Spend::pay`]. Already-admitted calls always finish, regardless of
 //! subsequent [`pause`](CallStarts::pause) or [`close`](CallStarts::close). `close` is permanent;
 //! `pay` on a closed gate returns `Stopped::Cancelled` without ever polling the call closure.
+//!
+//! Use [`CallStarts::child`] to derive a scoped gate (e.g., per-call revalidation) that inherits
+//! its parent's `pause` and `close` atomically on every admission without affecting siblings.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
+
 use budget::{Billed, Hold, PayError, Spend, Stopped};
 use tokio::sync::watch;
 
 /// A gate that lets AI-call starts through, holds them while paused, and cancels them when closed.
-/// Default is open. Cheap clone: `watch::Sender` is `Clone`.
+/// Default is open. Cheap clone: `watch::Sender` and `Arc` are both cheap clones.
 #[derive(Clone)]
-pub struct CallStarts(watch::Sender<Kind>);
+pub struct CallStarts {
+    tx: watch::Sender<Kind>,
+    parent: Option<Arc<CallStarts>>,
+}
 
 impl Default for CallStarts {
     fn default() -> Self {
-        Self(watch::channel(Kind::Open).0)
+        Self {
+            tx: watch::channel(Kind::Open).0,
+            parent: None,
+        }
     }
 }
 
@@ -29,9 +41,20 @@ enum Kind {
 }
 
 impl CallStarts {
+    /// Creates a child gate scoped under `self`. Every admission through the child enforces BOTH
+    /// `self` (and any ancestors) and the child gate atomically: if any ancestor is paused, the
+    /// child waits; if any ancestor is closed, the child is closed. Pausing or closing the child
+    /// never affects `self`.
+    pub fn child(&self) -> CallStarts {
+        CallStarts {
+            tx: watch::channel(Kind::Open).0,
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
     /// Prevents new calls from starting. Idempotent; already-admitted calls run to completion.
     pub fn pause(&self) {
-        self.0.send_if_modified(|k| {
+        self.tx.send_if_modified(|k| {
             if *k == Kind::Open {
                 *k = Kind::Paused;
                 true
@@ -43,7 +66,7 @@ impl CallStarts {
 
     /// Lets paused calls through. Idempotent.
     pub fn resume(&self) {
-        self.0.send_if_modified(|k| {
+        self.tx.send_if_modified(|k| {
             if *k == Kind::Paused {
                 *k = Kind::Open;
                 true
@@ -55,7 +78,7 @@ impl CallStarts {
 
     /// Permanently closes the gate. All pending and future calls return `Stopped::Cancelled`.
     pub fn close(&self) {
-        self.0.send_if_modified(|k| {
+        self.tx.send_if_modified(|k| {
             if *k != Kind::Closed {
                 *k = Kind::Closed;
                 true
@@ -63,6 +86,23 @@ impl CallStarts {
                 false
             }
         });
+    }
+
+    /// Resolves immediately if this gate or any ancestor is already closed, or as soon as any of
+    /// them calls [`CallStarts::close`]. Never resolves on `pause` or `resume`. Cancel-safe for
+    /// use inside `tokio::select!`.
+    pub async fn closed(&self) {
+        let mut rxs = self.subscribe_chain();
+        loop {
+            for rx in &mut rxs {
+                if *rx.borrow_and_update() == Kind::Closed {
+                    return;
+                }
+            }
+            if !wait_any_changed(&mut rxs, std::future::pending()).await {
+                return;
+            }
+        }
     }
 
     /// Gates entry, then pays through [`Spend::pay`]. Returns `Stopped::Cancelled` if the gate is
@@ -94,9 +134,19 @@ impl CallStarts {
         self.start(future).await
     }
 
-    /// Waits until open (or closed), first-polls `future` synchronously under the gate's read
-    /// lock, then releases the lock and lets the future run freely. Returns `None` if the gate is
-    /// closed before the first poll. Never holds the gate lock across an await.
+    fn subscribe_chain(&self) -> Vec<watch::Receiver<Kind>> {
+        let mut rxs = Vec::new();
+        let mut cur = Some(self);
+        while let Some(gate) = cur {
+            rxs.push(gate.tx.subscribe());
+            cur = gate.parent.as_deref();
+        }
+        rxs
+    }
+
+    /// Waits until open (or closed), first-polls `future` synchronously while open, then lets the
+    /// future run freely. Returns `None` if the gate (or any ancestor) is closed before the first
+    /// poll. Never holds a lock across an await.
     async fn start<F: Future>(&self, future: F) -> Option<F::Output> {
         self.start_until(future, std::future::pending()).await
     }
@@ -108,22 +158,32 @@ impl CallStarts {
     ) -> Option<F::Output> {
         let mut future = std::pin::pin!(future);
         let mut cancel = std::pin::pin!(cancel);
-        let mut rx = self.0.subscribe();
+        let mut rxs = self.subscribe_chain();
 
         loop {
-            // Phase 1: check gate state and optionally first-poll, all synchronously.
-            // borrow_and_update marks the current value as seen so changed().await waits for
-            // the NEXT change, not the value already observed.
+            // Phase 1: check every gate in the chain and optionally first-poll, all synchronously.
+            // borrow_and_update marks every level's current value as seen so changed().await waits
+            // for the NEXT change at any level.
             let step = std::future::poll_fn(|cx| {
                 if cancel.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(Step::Closed);
                 }
-                let borrow = rx.borrow_and_update();
-                Poll::Ready(match *borrow {
-                    Kind::Closed => Step::Closed,
-                    Kind::Open => Step::FirstPoll(future.as_mut().poll(cx)),
-                    Kind::Paused => Step::Wait,
-                })
+                let mut any_paused = false;
+                let mut any_closed = false;
+                for rx in &mut rxs {
+                    match *rx.borrow_and_update() {
+                        Kind::Closed => any_closed = true,
+                        Kind::Paused => any_paused = true,
+                        Kind::Open => {}
+                    }
+                }
+                if any_closed {
+                    Poll::Ready(Step::Closed)
+                } else if any_paused {
+                    Poll::Ready(Step::Wait)
+                } else {
+                    Poll::Ready(Step::FirstPoll(future.as_mut().poll(cx)))
+                }
             })
             .await;
 
@@ -135,27 +195,40 @@ impl CallStarts {
                 // pause or close (in-flight cancellation is handled inside the paid closure so
                 // receipts are never dropped).
                 Step::FirstPoll(Poll::Pending) => return Some(future.await),
-                // Gate is paused: wait for the next state change or cancellation, then re-check.
+                // At least one gate in the chain is paused: wait for any change or cancellation.
                 Step::Wait => {
-                    let mut changed = std::pin::pin!(rx.changed());
-                    let keep_going = std::future::poll_fn(|cx| {
-                        if cancel.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(false);
-                        }
-                        match changed.as_mut().poll(cx) {
-                            Poll::Ready(Ok(())) => Poll::Ready(true),
-                            Poll::Ready(Err(_)) => Poll::Ready(false),
-                            Poll::Pending => Poll::Pending,
-                        }
-                    })
-                    .await;
-                    if !keep_going {
+                    if !wait_any_changed(&mut rxs, cancel.as_mut()).await {
                         return None;
                     }
                 }
             }
         }
     }
+}
+
+/// Waits until any receiver in `rxs` observes a change (returns `true`) or `cancel` resolves /
+/// a sender drops (returns `false`).
+async fn wait_any_changed<C: Future<Output = ()>>(
+    rxs: &mut [watch::Receiver<Kind>],
+    cancel: C,
+) -> bool {
+    let mut cancel = std::pin::pin!(cancel);
+    let mut futs: Vec<Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send + '_>>> =
+        rxs.iter_mut().map(|rx| Box::pin(rx.changed()) as _).collect();
+    std::future::poll_fn(|cx| {
+        if cancel.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(false);
+        }
+        for fut in &mut futs {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => return Poll::Ready(true),
+                Poll::Ready(Err(_)) => return Poll::Ready(false),
+                Poll::Pending => {}
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 enum Step<T> {
@@ -258,5 +331,57 @@ mod tests {
         gate.close();
         tx.send(99).unwrap();
         assert_eq!(handle.await.unwrap(), Some(99));
+    }
+
+    #[tokio::test]
+    async fn child_inherits_parent_pause_and_close_without_affecting_parent() {
+        let parent = CallStarts::default();
+        let child = parent.child();
+
+        // Pausing the parent blocks the child even while the child is open.
+        parent.pause();
+        let mut fut = std::pin::pin!(child.gate(async { 11u32 }));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        parent.resume();
+        assert_eq!(fut.await, Some(11));
+
+        // Closing the child does not close the parent.
+        child.close();
+        assert_eq!(child.gate(async { 22u32 }).await, None);
+        assert_eq!(parent.gate(async { 33u32 }).await, Some(33));
+
+        // Closing the parent closes a fresh open child immediately.
+        let sibling = parent.child();
+        parent.close();
+        assert_eq!(sibling.gate(async { 44u32 }).await, None);
+    }
+
+    #[tokio::test]
+    async fn closed_ignores_pause_resume_and_resolves_on_self_or_parent_close() {
+        let parent = CallStarts::default();
+        let child = parent.child();
+        let mut closed = std::pin::pin!(child.closed());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Pausing/resuming either gate must not resolve `closed()`.
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+        parent.pause();
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+        child.pause();
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+        parent.resume();
+        child.resume();
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Closing the parent resolves child.closed() immediately.
+        parent.close();
+        closed.await;
+
+        // Already-closed gate resolves closed() immediately on entry.
+        parent.closed().await;
+        child.closed().await;
     }
 }

@@ -224,3 +224,31 @@ async fn precision_column_is_mandatory_idempotent_on_migrate_and_provider_agnost
     assert!(fine_rows.contains(&(gn_city_id, true)), "city_or_finer must be fine");
     assert!(fine_rows.contains(&(gn_coarse_id, false)), "coarse must not be fine");
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a PG16 instance"]
+async fn listen_for_changes_on_wakes_on_place_save() {
+    let (places, pool) = places_with_pool().await;
+
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .expect("connect listener");
+    places::listen_for_changes_on(&mut listener)
+        .await
+        .expect("listen_for_changes_on");
+
+    let feature_id = format!("notify.{}", uuid::Uuid::new_v4());
+    let body = feature_collection(&feature_id, "district.notify", "Notify District", None);
+    let candidate = places::mapbox::parse(&body)
+        .expect("parse mapbox")
+        .into_iter()
+        .next()
+        .expect("candidate");
+    places.save(&candidate).await.expect("save place");
+
+    let notif = tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv())
+        .await
+        .expect("places notify must arrive promptly")
+        .expect("recv notify");
+    assert_eq!(notif.payload(), "", "places_change payload must remain constant-size empty");
+}

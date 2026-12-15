@@ -53,6 +53,17 @@ pub use store::{AreaResolution, Place};
 
 use sqlx::{PgConnection, PgPool};
 
+const CHANGE_CHANNEL: &str = "places_change";
+
+/// Registers this Postgres listener for change notifications emitted whenever `places` commits
+/// mutations to places, known areas, or area memberships. The channel name stays private inside
+/// `places`.
+pub async fn listen_for_changes_on(
+    listener: &mut sqlx::postgres::PgListener,
+) -> Result<(), sqlx::Error> {
+    listener.listen(CHANGE_CHANNEL).await
+}
+
 /// Mapbox geocoding configuration for `Places::lookup`.
 pub struct Config {
     /// Base URL for the Mapbox API. Production: `https://api.mapbox.com`.
@@ -156,6 +167,19 @@ impl Places {
         .await?;
         if !area_feature_idx_ready {
             sqlx::raw_sql(include_str!("../migrations/0008_place_area_feature_idx.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let notify_ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_trigger \
+                            WHERE tgname = 'area_membership_order_notify' \
+                              AND tgrelid = 'places.area_membership_order'::regclass)",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !notify_ready {
+            sqlx::raw_sql(include_str!("../migrations/0009_places_notify.sql"))
                 .execute(&mut *tx)
                 .await?;
         }
