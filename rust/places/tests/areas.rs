@@ -186,3 +186,50 @@ async fn migrate_creates_place_area_feature_index_and_is_idempotent() {
     let def = indexdef.expect("place_area_feature_id_place_id_idx must exist");
     assert!(def.contains("(feature_id, place_id)"), "unexpected indexdef: {def}");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn resolve_ancestors_returns_ordered_ancestors_including_multi_county_cities() {
+    let places = places().await;
+    // Save two venues in the same city spanning two different counties (e.g., Austin across Travis & Williamson).
+    let venue_a = r#"{"type":"FeatureCollection","features":[{"geometry":{"type":"Point","coordinates":[-97.74,30.26]},"properties":{"mapbox_id":"address.anc-1","feature_type":"address","name":"anc-1","context":{"place":{"mapbox_id":"place.anc-city","name":"Anc City"},"district":{"mapbox_id":"district.anc-county-a","name":"Anc County A"},"region":{"mapbox_id":"region.anc-state","name":"Anc State"},"country":{"mapbox_id":"country.anc-nation","name":"Anc Nation"}}}}]}"#;
+    let venue_b = r#"{"type":"FeatureCollection","features":[{"geometry":{"type":"Point","coordinates":[-97.75,30.45]},"properties":{"mapbox_id":"address.anc-2","feature_type":"address","name":"anc-2","context":{"place":{"mapbox_id":"place.anc-city","name":"Anc City"},"district":{"mapbox_id":"district.anc-county-b","name":"Anc County B"},"region":{"mapbox_id":"region.anc-state","name":"Anc State"},"country":{"mapbox_id":"country.anc-nation","name":"Anc Nation"}}}}]}"#;
+    save(&places, venue_a).await;
+    save(&places, venue_b).await;
+
+    let city = places
+        .known_area("mapbox", "place.anc-city")
+        .await
+        .expect("known_area")
+        .expect("city exists");
+    assert_eq!(city.level, places::AreaLevel::City);
+    assert_eq!(city.name, "Anc City");
+
+    let city_ancestors = places
+        .resolve_ancestors("mapbox", "place.anc-city")
+        .await
+        .expect("city ancestors");
+    let ids: Vec<&str> = city_ancestors.iter().map(|a| a.feature_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "district.anc-county-a",
+            "district.anc-county-b",
+            "region.anc-state",
+            "country.anc-nation",
+        ]
+    );
+
+    let county_ancestors = places
+        .resolve_ancestors("mapbox", "district.anc-county-a")
+        .await
+        .expect("county ancestors");
+    let county_ids: Vec<&str> = county_ancestors.iter().map(|a| a.feature_id.as_str()).collect();
+    assert_eq!(county_ids, vec!["region.anc-state", "country.anc-nation"]);
+
+    let country_ancestors = places
+        .resolve_ancestors("mapbox", "country.anc-nation")
+        .await
+        .expect("country ancestors");
+    assert!(country_ancestors.is_empty());
+}

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 use sqlx::{PgConnection, PgPool};
@@ -6,6 +6,25 @@ use sqlx::{PgConnection, PgPool};
 use crate::candidate::{Area, AreaLevel, Candidate, Point, PointPrecision};
 use crate::error::{SaveFailed, GetFailed, FindFailed};
 use crate::place_id::PlaceId;
+
+/// Canonical metadata for one stored geographic area in `places.known_area` (city-max granularity).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownArea {
+    pub level: AreaLevel,
+    pub provider: String,
+    pub feature_id: String,
+    pub name: String,
+    pub qualified: String,
+}
+
+fn area_level_rank(level: AreaLevel) -> u8 {
+    match level {
+        AreaLevel::City => 0,
+        AreaLevel::District => 1,
+        AreaLevel::Region => 2,
+        AreaLevel::Country => 3,
+    }
+}
 
 /// A stored place as returned by `Places::get`.
 #[derive(Debug)]
@@ -50,19 +69,34 @@ pub(crate) async fn write_candidate_areas(
 ) -> Result<(), SaveFailed> {
     // (provider, feature_id) -> (level, name, qualified)
     let mut known = BTreeMap::new();
+    // (provider, child_feature_id, parent_feature_id)
+    let mut parents = BTreeSet::new();
     // (place_id, level) -> (feature_id, label)
     let mut members = BTreeMap::new();
     for (c, place_id) in candidates {
-        for area in c.areas() {
+        let areas = c.areas();
+        for area in areas {
             known
                 .entry((c.provider(), area.feature_id.as_str()))
                 .or_insert_with(|| {
-                    (area.level, area.label.as_str(), build_qualified_name(area, c.areas()))
+                    (area.level, area.label.as_str(), build_qualified_name(area, areas))
                 });
             if let Some(id) = place_id {
                 members
                     .entry((*id, area.level.as_str()))
                     .or_insert((area.feature_id.as_str(), area.label.as_str()));
+            }
+            let child_rank = area_level_rank(area.level);
+            for parent in areas {
+                if area_level_rank(parent.level) > child_rank
+                    && area.feature_id != parent.feature_id
+                {
+                    parents.insert((
+                        c.provider(),
+                        area.feature_id.as_str(),
+                        parent.feature_id.as_str(),
+                    ));
+                }
             }
         }
     }
@@ -78,6 +112,20 @@ pub(crate) async fn write_candidate_areas(
         .bind(level.as_str())
         .bind(name)
         .bind(qualified)
+        .execute(&mut *db)
+        .await
+        .map_err(SaveFailed)?;
+    }
+
+    for (provider, child_feature_id, parent_feature_id) in parents {
+        sqlx::query(
+            "INSERT INTO places.known_area_parent (provider, child_feature_id, parent_feature_id) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (provider, child_feature_id, parent_feature_id) DO NOTHING",
+        )
+        .bind(provider)
+        .bind(child_feature_id)
+        .bind(parent_feature_id)
         .execute(&mut *db)
         .await
         .map_err(SaveFailed)?;
@@ -301,6 +349,100 @@ pub(crate) async fn resolve_area_by_id_on(
         None => Ok(AreaResolution::Unknown),
         Some(qualified) => found_on(on, provider, feature_id, &qualified).await,
     }
+}
+
+pub(crate) async fn known_area(
+    pool: &PgPool,
+    provider: &str,
+    feature_id: &str,
+) -> Result<Option<KnownArea>, FindFailed> {
+    let mut conn = pool.acquire().await?;
+    known_area_on(&mut conn, provider, feature_id).await
+}
+
+pub(crate) async fn known_area_on(
+    on: &mut PgConnection,
+    provider: &str,
+    feature_id: &str,
+) -> Result<Option<KnownArea>, FindFailed> {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT level, provider, feature_id, name, qualified \
+         FROM places.known_area \
+         WHERE provider = $1 AND feature_id = $2",
+    )
+    .bind(provider)
+    .bind(feature_id)
+    .fetch_optional(&mut *on)
+    .await?;
+    let Some((level_str, provider, feature_id, name, qualified)) = row else {
+        return Ok(None);
+    };
+    let level = AreaLevel::from_str(&level_str).ok_or_else(|| {
+        FindFailed(sqlx::Error::ColumnDecode {
+            index: "level".into(),
+            source: format!("unrecognised area level: {level_str:?}").into(),
+        })
+    })?;
+    Ok(Some(KnownArea {
+        level,
+        provider,
+        feature_id,
+        name,
+        qualified,
+    }))
+}
+
+pub(crate) async fn resolve_ancestors(
+    pool: &PgPool,
+    provider: &str,
+    feature_id: &str,
+) -> Result<Vec<KnownArea>, FindFailed> {
+    let mut conn = pool.acquire().await?;
+    resolve_ancestors_on(&mut conn, provider, feature_id).await
+}
+
+pub(crate) async fn resolve_ancestors_on(
+    on: &mut PgConnection,
+    provider: &str,
+    feature_id: &str,
+) -> Result<Vec<KnownArea>, FindFailed> {
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT kp.level, kp.provider, kp.feature_id, kp.name, kp.qualified \
+         FROM places.known_area_parent rel \
+         JOIN places.known_area kp \
+           ON kp.provider = rel.provider \
+          AND kp.feature_id = rel.parent_feature_id \
+         WHERE rel.provider = $1 \
+           AND rel.child_feature_id = $2 \
+         ORDER BY CASE kp.level \
+             WHEN 'city' THEN 0 \
+             WHEN 'district' THEN 1 \
+             WHEN 'region' THEN 2 \
+             WHEN 'country' THEN 3 \
+             ELSE 4 \
+         END, kp.feature_id",
+    )
+    .bind(provider)
+    .bind(feature_id)
+    .fetch_all(&mut *on)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (level_str, provider, feature_id, name, qualified) in rows {
+        let level = AreaLevel::from_str(&level_str).ok_or_else(|| {
+            FindFailed(sqlx::Error::ColumnDecode {
+                index: "level".into(),
+                source: format!("unrecognised area level: {level_str:?}").into(),
+            })
+        })?;
+        out.push(KnownArea {
+            level,
+            provider,
+            feature_id,
+            name,
+            qualified,
+        });
+    }
+    Ok(out)
 }
 
 /// The one place the members of a known area are read.

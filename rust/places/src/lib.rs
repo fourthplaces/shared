@@ -49,7 +49,7 @@ pub use error::{SaveFailed, GetFailed, MigrateFailed, LookupFailed, FindFailed, 
 pub use lookup::LookedUp;
 pub use place_id::PlaceId;
 pub use candidate::{Area, AreaLevel, Candidate, Point, PointPrecision};
-pub use store::{AreaResolution, Place};
+pub use store::{AreaResolution, KnownArea, Place};
 
 use sqlx::{PgConnection, PgPool};
 
@@ -184,6 +184,17 @@ impl Places {
                 .await?;
         }
 
+        let area_parent_ready: bool = sqlx::query_scalar(
+            "SELECT to_regclass('places.known_area_parent') IS NOT NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !area_parent_ready {
+            sqlx::raw_sql(include_str!("../migrations/0010_known_area_parent.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+
         // One-time backfill: replay every cached geocode response into the new known_area table.
         // This runs only when known_area is freshly created so a re-start never re-indexes.
         if !known_area_existed {
@@ -284,6 +295,45 @@ impl Places {
         feature_id: &str,
     ) -> Result<AreaResolution, FindFailed> {
         store::resolve_area_by_id_on(on, provider, feature_id).await
+    }
+
+    /// Reads the canonical `KnownArea` metadata (level, name, qualified name) for one stored
+    /// `(provider, feature_id)` area, or `None` when unknown.
+    pub async fn known_area(
+        &self,
+        provider: &str,
+        feature_id: &str,
+    ) -> Result<Option<KnownArea>, FindFailed> {
+        store::known_area(&self.pool, provider, feature_id).await
+    }
+
+    /// Snapshot variant of [`Self::known_area`] executing on the caller's Postgres connection.
+    pub async fn known_area_on(
+        on: &mut PgConnection,
+        provider: &str,
+        feature_id: &str,
+    ) -> Result<Option<KnownArea>, FindFailed> {
+        store::known_area_on(on, provider, feature_id).await
+    }
+
+    /// Resolves all coarser ancestor areas containing `(provider, feature_id)` ordered from finest
+    /// to coarsest (`district`, `region`, `country`), excluding `(provider, feature_id)` itself.
+    /// Supports multi-county cities cleanly via the `places.known_area_parent` join table.
+    pub async fn resolve_ancestors(
+        &self,
+        provider: &str,
+        feature_id: &str,
+    ) -> Result<Vec<KnownArea>, FindFailed> {
+        store::resolve_ancestors(&self.pool, provider, feature_id).await
+    }
+
+    /// Snapshot variant of [`Self::resolve_ancestors`] executing on the caller's Postgres connection.
+    pub async fn resolve_ancestors_on(
+        on: &mut PgConnection,
+        provider: &str,
+        feature_id: &str,
+    ) -> Result<Vec<KnownArea>, FindFailed> {
+        store::resolve_ancestors_on(on, provider, feature_id).await
     }
 
     /// The area membership sequence: how many transactions have mutated area identity,
