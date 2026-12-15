@@ -23,6 +23,10 @@ pub trait Asked: seal::Asked + Sync {
     /// Read by `Prompt::new`, which refuses a model that cannot see a file when the input is a page.
     #[doc(hidden)]
     const NEEDS_SIGHT: bool;
+    /// True for [`Cached`](crate::Cached), whose shared prefix carries `cache_control: ephemeral`
+    /// and can incur a 1.25x vendor cache-write surcharge on the first request.
+    #[doc(hidden)]
+    const HAS_CACHED_PREFIX: bool = false;
     /// The type whose schema the prompt's digest hashes for the input: the input's own, and `()` for a page, which is what a page-reading prompt has always hashed.
     #[doc(hidden)]
     type Described: JsonSchema;
@@ -67,7 +71,13 @@ impl<I: Asked, O> Prompt<I, O> {
     /// This bounds reservations, not a vendor's eventual bill or an entire multi-request chat and its tools.
     pub fn maximum_reservation(&self) -> Result<Usd, QuoteRefused> {
         let limit = self.request_byte_limit.ok_or(QuoteRefused::Unbounded)?;
-        let input = u64::try_from(limit.get()).map_err(|_overflow| QuoteRefused::Overflow)?;
+        let raw_input = u64::try_from(limit.get()).map_err(|_overflow| QuoteRefused::Overflow)?;
+        // A cached prefix can bill 1.25x on its first (cache-write) request.
+        let input = if I::HAS_CACHED_PREFIX {
+            raw_input.checked_mul(5).ok_or(QuoteRefused::Overflow)?.div_ceil(4)
+        } else {
+            raw_input
+        };
         let input = input.checked_add(if I::NEEDS_SIGHT { crate::money::PICTURE_HOLD_TOKENS } else { 0 }).ok_or(QuoteRefused::Overflow)?;
         let mut total = Usd::ZERO;
         for model in self.models {
@@ -247,13 +257,19 @@ impl<I: Asked, O: JsonSchema> Prompt<I, O> {
             Reason::InputTooBig => QuoteRefused::InputTooBig,
             _ => QuoteRefused::CannotEncode,
         })?;
-        if laid.user.len() > self.largest_input() {
+        let laid_bytes = laid
+            .cached_prefix
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(laid.user.len());
+        if laid_bytes > self.largest_input() {
             return Err(QuoteRefused::InputTooBig);
         }
         let per_model = json::first_requests_for_laid(self, &laid)
             .map_err(|_encode_err| QuoteRefused::CannotEncode)?;
         let pic_data_len = laid.picture.as_ref().map_or(0, |p| crate::money::bytes(p.data_url_len()));
         let page_tokens = if laid.picture.is_some() { crate::money::PICTURE_HOLD_TOKENS } else { 0 };
+        let has_cache_prefix = laid.cached_prefix.is_some();
         let headroom = self.repair_headroom();
 
         let mut total = Usd::ZERO;
@@ -269,12 +285,17 @@ impl<I: Asked, O: JsonSchema> Prompt<I, O> {
             if let Context::Tokens(window) = model.context() {
                 repair_len = repair_len.min(usize::try_from(window).unwrap_or(usize::MAX));
             }
-            let first_in = crate::money::bytes(first_len)
-                .saturating_sub(pic_data_len)
+            let scale_cache = |raw: u64| -> Result<u64, QuoteRefused> {
+                if has_cache_prefix {
+                    raw.checked_mul(5).ok_or(QuoteRefused::Overflow).map(|n| n.div_ceil(4))
+                } else {
+                    Ok(raw)
+                }
+            };
+            let first_in = scale_cache(crate::money::bytes(first_len).saturating_sub(pic_data_len))?
                 .checked_add(page_tokens)
                 .ok_or(QuoteRefused::Overflow)?;
-            let repair_in = crate::money::bytes(repair_len)
-                .saturating_sub(pic_data_len)
+            let repair_in = scale_cache(crate::money::bytes(repair_len).saturating_sub(pic_data_len))?
                 .checked_add(page_tokens)
                 .ok_or(QuoteRefused::Overflow)?;
             let first_hold = crate::money::reservation_for(rates, first_in, u64::from(self.max_tokens))

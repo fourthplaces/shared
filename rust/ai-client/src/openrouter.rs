@@ -144,20 +144,28 @@ pub(crate) fn encode(call: &WriteCall) -> Result<Vec<u8>, OurSide> {
     let mut messages = vec![json!({ "role": "system", "content": call.system })];
     for (at, turn) in call.turns.iter().enumerate() {
         messages.push(match turn {
-            // The page rides on the first user turn as a file part (OpenRouter's PDF input, `file_data` a data URL).
-            Turn::User { text } => match (&call.picture, at) {
-                (Some(page), 0) if page.is_pdf() => json!({
+            // The page rides on the first user turn as a file part (OpenRouter's PDF input, `file_data` a data URL);
+            // a shared `Cached` prefix rides as block 0 with `cache_control: ephemeral` ahead of the varying turn text.
+            Turn::User { text } => match (&call.picture, &call.cached_prefix, at) {
+                (Some(page), _, 0) if page.is_pdf() => json!({
                     "role": "user",
                     "content": [
                         { "type": "text", "text": text },
                         { "type": "file", "file": { "filename": PAGE_FILENAME, "file_data": page.data_url() } },
                     ],
                 }),
-                (Some(image), 0) => json!({
+                (Some(image), _, 0) => json!({
                     "role": "user",
                     "content": [
                         { "type": "text", "text": text },
                         { "type": "image_url", "image_url": { "url": image.data_url() } },
+                    ],
+                }),
+                (None, Some(prefix), 0) => json!({
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": prefix, "cache_control": { "type": "ephemeral" } },
+                        { "type": "text", "text": text },
                     ],
                 }),
                 _ => json!({ "role": "user", "content": text }),

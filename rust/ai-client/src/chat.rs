@@ -370,7 +370,7 @@ where
                 let last = request >= max_requests;
                 let callable = !offered.is_empty() && !last;
                 let tools_wire = (!offered.is_empty()).then(|| Arc::new(Tools { offered: wire.clone(), callable }));
-                let shown = Shown { turns: Arc::from(rows.clone()), picture: None, tools: tools_wire, input: None };
+                let shown = Shown { turns: Arc::from(rows.clone()), picture: None, cached_prefix: None, tools: tools_wire, input: None };
                 let ask = Ask { operation: "chat", repair_operation: "chat_repair", asker: Asker::Prompt, request, largest_body: Some(largest_history) };
                 let judge = move |model: &Model, reply: &WriteReply| judge_chat::<O>(model, reply, accept, callable);
                 let replied = match ask_models(ctx, &job.prompt, shown, &judge, ask).await {

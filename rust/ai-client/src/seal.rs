@@ -23,8 +23,10 @@ pub trait Reasoned {
     }
 }
 
-/// An input laid out for the model: the user block's text, and for a page the page attached to it.
+/// An input laid out for the model: an optional shared cacheable prefix, the user block's text,
+/// and for a page the page attached to it.
 pub struct Laid {
+    pub cached_prefix: Option<String>,
     pub user: String,
     pub picture: Option<Picture>,
     /// The input as JSON, which the scripted vendor answers by (a function of the input, not of the layout it was shown in). `None` for a page.
@@ -42,7 +44,7 @@ impl<T: Serialize + JsonSchema + Sync> Asked for T {
         let Ok(value) = serde_json::to_value(self) else {
             return Err(Reason::OnOurSide(OurSide::INPUT_CANNOT_BE_WRITTEN));
         };
-        Ok(Laid { user: layout::user(&value), picture: None, value: Some(Arc::new(value)) })
+        Ok(Laid { cached_prefix: None, user: layout::user(&value), picture: None, value: Some(Arc::new(value)) })
     }
 }
 

@@ -98,7 +98,7 @@ impl seal::Asked for Picture {
         if self.bytes.len() > Picture::MAX_BYTES {
             return Err(Reason::InputTooBig);
         }
-        Ok(Laid { user: layout::picture_user().to_owned(), picture: Some(self.clone()), value: None })
+        Ok(Laid { cached_prefix: None, user: layout::picture_user().to_owned(), picture: Some(self.clone()), value: None })
     }
 }
 
@@ -125,6 +125,7 @@ mod tests {
             schema_name: "t",
             schema: Arc::new(json!({ "type": "object" })),
             picture,
+            cached_prefix: None,
             repair: None,
             tools: None,
             input: None,
