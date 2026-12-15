@@ -129,6 +129,9 @@ pub(crate) struct WriteCall {
     pub(crate) schema: Arc<Value>,
     /// The page the model is asked to read, for a `Prompt<Picture, O>`; `None` for every other ask. It rides on the first user turn.
     pub(crate) picture: Option<Picture>,
+    /// Shared prefix laid out before the first user turn and marked `cache_control: ephemeral` on
+    /// the wire, for `Prompt<Cached<P, I>, O>`; `None` for every other ask.
+    pub(crate) cached_prefix: Option<String>,
     /// `Some` only on the second ask to one model: the conversation then also holds that model's reply and the
     /// error.
     pub(crate) repair: Option<Repair>,

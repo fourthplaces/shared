@@ -18,6 +18,7 @@ extern crate self as ai_client;
 mod answer;
 mod assemblyai;
 mod attempt;
+mod cached;
 mod call;
 mod call_starts;
 mod chat;
@@ -47,6 +48,7 @@ mod vendor;
 mod windows;
 
 pub use answer::{Answered, Declined, EmbedReason, JobReason, OurSide, Reason, TranscribeReason, Trouble, Unanswered};
+pub use cached::Cached;
 pub use call::{Call, CallEvent, Job, Observer, Written};
 pub use call_starts::CallStarts;
 pub use chat::{ChatOptions, ChatPrompt, ChatReason, History, HistoryFailed, Message};

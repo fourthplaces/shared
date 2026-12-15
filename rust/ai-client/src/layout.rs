@@ -191,6 +191,7 @@ mod tests {
             schema_name: "t",
             schema: Arc::new(json!({ "type": "object" })),
             picture: None,
+            cached_prefix: None,
             repair: None,
             tools: None,
             input: None,

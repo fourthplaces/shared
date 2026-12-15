@@ -148,6 +148,7 @@ enum Sent {
 pub(crate) struct Shown {
     pub(crate) turns: Arc<[Turn]>,
     pub(crate) picture: Option<Picture>,
+    pub(crate) cached_prefix: Option<String>,
     pub(crate) tools: Option<Arc<Tools>>,
     pub(crate) input: Option<Arc<Value>>,
 }
@@ -205,8 +206,13 @@ async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCal
         return Sent::End(Reason::OnOurSide(OurSide::NO_RATES));
     };
     // A page rides in the body as base64, and a byte of that is not a token: the page is held at its declared bound and the rest of the body at
-    // one token a byte.
-    let text_tokens = bytes(body.len()).saturating_sub(call.picture.as_ref().map_or(0, |page| bytes(page.data_url_len())));
+    // one token a byte. When a cached prefix is present, add 1.25x headroom so a cache-write surcharge cannot overrun the hold.
+    let raw_text_tokens = bytes(body.len()).saturating_sub(call.picture.as_ref().map_or(0, |page| bytes(page.data_url_len())));
+    let text_tokens = if call.cached_prefix.is_some() {
+        raw_text_tokens.saturating_mul(5).div_ceil(4)
+    } else {
+        raw_text_tokens
+    };
     let page_tokens = if call.picture.is_some() { PICTURE_HOLD_TOKENS } else { 0 };
     let held_in_tokens = text_tokens.saturating_add(page_tokens);
     let held_out_tokens = u64::from(call.max_tokens);
@@ -278,10 +284,10 @@ where
     O: DeserializeOwned + JsonSchema,
 {
     let inner = ctx.client.inner();
-    let Laid { user, picture, value } = laid;
+    let Laid { cached_prefix, user, picture, value } = laid;
     let receipts: Vec<PaidRef> = Vec::new();
 
-    if user.len() > prompt.largest_input() {
+    if cached_prefix.as_deref().map_or(0, str::len).saturating_add(user.len()) > prompt.largest_input() {
         return ended(Reason::InputTooBig, receipts);
     }
     if inner.windows.openrouter.is_shut() {
@@ -292,7 +298,7 @@ where
     }
 
     let judge = |model: &Model, reply: &WriteReply| judge_plain::<O>(model, reply, check);
-    let shown = Shown { turns: Arc::from([Turn::User { text: user }]), picture, tools: None, input: value };
+    let shown = Shown { turns: Arc::from([Turn::User { text: user }]), picture, cached_prefix, tools: None, input: value };
     let replied = ask_models(ctx, prompt, shown, &judge, ask).await?;
     Ok(Answered::new(replied.value, replied.answered_by, replied.receipts))
 }
@@ -322,6 +328,7 @@ fn first_ask<I, O>(prompt: &Prompt<I, O>, model: &Model, system: &str, schema: &
         schema_name: prompt.name(),
         schema: Arc::clone(schema),
         picture: shown.picture.clone(),
+        cached_prefix: shown.cached_prefix.clone(),
         repair: None,
         tools: shown.tools.clone(),
         input: shown.input.clone(),
@@ -338,6 +345,7 @@ pub(crate) fn first_requests_for_laid<I, O: JsonSchema>(
     let shown = Shown {
         turns: Arc::from([Turn::User { text: laid.user.clone() }]),
         picture: laid.picture.clone(),
+        cached_prefix: laid.cached_prefix.clone(),
         tools: None,
         input: None,
     };
@@ -355,7 +363,7 @@ pub(crate) fn first_requests_for_laid<I, O: JsonSchema>(
 /// client, no hold, no I/O. The request is `first_ask`'s and the bytes are `openrouter::encode`'s, which is what every `Writer` encodes with.
 /// `Err` when a request cannot be written. A repair ask is not measured: it holds a reply that no model has written yet.
 pub(crate) fn largest_first_request<I, O: JsonSchema>(prompt: &Prompt<I, O>, user: String) -> Result<usize, OurSide> {
-    let laid = Laid { user, picture: None, value: None };
+    let laid = Laid { cached_prefix: None, user, picture: None, value: None };
     let lengths = first_requests_for_laid(prompt, &laid)?;
     Ok(lengths.into_iter().map(|(_, len)| len).max().unwrap_or(0))
 }
@@ -648,6 +656,7 @@ mod tests {
             schema_name: ASK.name(),
             schema: Arc::new(schema::sent::<Reply>()),
             picture: None,
+            cached_prefix: None,
             repair: None,
             tools: None,
             input: None,
