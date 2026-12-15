@@ -4,4 +4,4 @@ error: cannot construct `budget::Cancel` with struct literal syntax due to priva
 5 |     Cancel { off: Default::default() }
   |     ^^^^^^   ----------------------- private field
   |
-  = note: ...and other private field `hub` that was not provided
+  = note: ...and other private fields `notify` and `hub` that were not provided

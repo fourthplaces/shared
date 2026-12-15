@@ -134,8 +134,9 @@ mod tests {
             tools: None,
             input: None,
         };
-        let bytes = encode(&call).expect("request encodes");
-        serde_json::from_slice(&bytes).expect("valid JSON")
+        let Ok(bytes) = encode(&call) else { panic!("request encodes") };
+        let Ok(value) = serde_json::from_slice(&bytes) else { panic!("valid JSON") };
+        value
     }
 
     #[test]
@@ -144,14 +145,14 @@ mod tests {
             SharedQuotes { quotes: vec!["City of Corcoran, MN.".to_owned()] },
             PlaceAsk { name: "Corcoran".to_owned(), sentence: "Met in Corcoran.".to_owned() },
         );
-        let laid = seal::Asked::lay_out(&input).expect("lays out");
-        let prefix = laid.cached_prefix.clone().expect("has cached prefix");
+        let Ok(laid) = seal::Asked::lay_out(&input) else { panic!("lays out") };
+        let Some(prefix) = laid.cached_prefix.clone() else { panic!("has cached prefix") };
         assert!(prefix.contains("<quotes>"), "{prefix}");
         assert!(laid.user.contains("<name>\nCorcoran\n</name>"), "{}", laid.user);
         // Merged value preserves top-level fields for scripted fake vendors.
-        let val = laid.value.as_ref().expect("has value");
-        assert_eq!(val["name"], "Corcoran");
-        assert_eq!(val["quotes"][0], "City of Corcoran, MN.");
+        let Some(val) = laid.value.as_ref() else { panic!("has value") };
+        assert_eq!(val.pointer("/name"), Some(&json!("Corcoran")));
+        assert_eq!(val.pointer("/quotes/0"), Some(&json!("City of Corcoran, MN.")));
 
         let sent = encode_call(Some(prefix.clone()), None);
         assert_eq!(sent.pointer("/messages/1/content/0/type"), Some(&json!("text")));
@@ -196,9 +197,13 @@ mod tests {
         const PLAIN_ASK: Prompt<Plain, Reply> =
             Prompt::new("cached-place-ask", "Pick a candidate.", &[HAIKU_5_5, LUNA], 64);
 
-        let limit = NonZeroUsize::new(40_000).expect("non-zero");
-        let plain_res = PLAIN_ASK.with_request_byte_limit(limit).maximum_reservation().expect("plain quote");
-        let cached_res = CACHED_ASK.with_request_byte_limit(limit).maximum_reservation().expect("cached quote");
+        let Some(limit) = NonZeroUsize::new(40_000) else { panic!("non-zero") };
+        let Ok(plain_res) = PLAIN_ASK.with_request_byte_limit(limit).maximum_reservation() else {
+            panic!("plain quote");
+        };
+        let Ok(cached_res) = CACHED_ASK.with_request_byte_limit(limit).maximum_reservation() else {
+            panic!("cached quote");
+        };
         assert!(
             cached_res.micro_usd() > plain_res.micro_usd(),
             "cached reservation ({cached_res}) must exceed plain ({plain_res}) for 1.25x cache write headroom"
