@@ -241,6 +241,7 @@ async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCal
                     tracing::error!(name: "ai_client.account", vendor = model.vendor().label(), why = why.words());
                     Sent::End(Reason::OnOurSide(why))
                 }
+                Ending::Cancelled => Sent::End(Reason::BudgetStopped(budget::Stopped::Cancelled)),
             }
         }
         Attempt::Replied { reply, paid_ref } => {

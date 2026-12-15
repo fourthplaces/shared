@@ -460,7 +460,9 @@ pub enum Abandon<'a> {
     Ambient,
 }
 
-/// `more` is true iff rows actually closed == limit.
+/// `more` is true iff rows actually closed == limit. Concurrently locked rows are skipped
+/// (`SKIP LOCKED`) rather than waited on, so `more == false` means fewer than `limit` unlocked
+/// rows were eligible during this call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AbandonedSweep {
     pub closed: u64,
@@ -499,6 +501,9 @@ pub trait Sweeps: Send + Sync {
         older_than: Duration,
         page: Page,
     ) -> Result<StaleMeters, ReadError>;
+    /// Closes up to `limit` eligible open holds older than `older_than` as `Unknown`, oldest first.
+    /// Concurrently locked rows are skipped (`SKIP LOCKED`) so multiple replicas can sweep without
+    /// blocking each other or live settles.
     async fn close_abandoned(
         &self,
         t: Abandon<'_>,

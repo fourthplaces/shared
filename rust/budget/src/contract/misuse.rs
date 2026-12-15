@@ -337,7 +337,7 @@ pub(super) async fn c78(fx: &Fixture) {
     use crate::engine::SettleError;
     use crate::errors::LedgerFault;
     use crate::reads::Charge;
-    let p = fx.ambient_payer(DayCap::Unmetered).await;
+    let p = fx.ambient_payer(DayCap::Limited(usd(10_000))).await;
     let route = crate::engine::Route::Ambient(p);
     let held = admit(fx, &route, 500).await;
     let pool = &fx.pg().pool;

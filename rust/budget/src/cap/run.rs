@@ -311,6 +311,7 @@ impl Spend {
 /// sweep, never by a drop.
 struct CapGuard {
     cancel: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
     hub: Arc<Hub>,
     armed: bool,
 }
@@ -319,6 +320,7 @@ impl Drop for CapGuard {
     fn drop(&mut self) {
         if self.armed {
             self.cancel.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
             self.hub.wake_all_route_waiters();
         }
     }
@@ -351,7 +353,8 @@ where
     let mut counts = from.above;
     counts.push(count.clone());
     let own = Arc::new(AtomicBool::new(false));
-    let cancel = CancelCheck::flagged(own.clone(), from.parent_cancel);
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let cancel = CancelCheck::flagged(own.clone(), notify.clone(), from.parent_cancel);
     let spend = Spend::under(
         engine.clone(),
         Route::Cap(meter),
@@ -363,6 +366,7 @@ where
     );
     let mut guard = CapGuard {
         cancel: own,
+        notify,
         hub: hub.clone(),
         armed: true,
     };

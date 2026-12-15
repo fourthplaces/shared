@@ -111,6 +111,7 @@ fn finish_embed(inner: &Inner, model: &Model, texts: &[&str], held_in_tokens: u6
                     tracing::error!(name: "ai_client.account", vendor = model.vendor().label(), why = why.words());
                     ended(EmbedReason::OnOurSide(why), receipts)
                 }
+                Ending::Cancelled => ended(EmbedReason::BudgetStopped(budget::Stopped::Cancelled), receipts),
             }
         }
         Attempt::Replied { reply, paid_ref } => {

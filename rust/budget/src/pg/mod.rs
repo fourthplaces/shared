@@ -144,6 +144,12 @@ const MIGRATIONS: &[Migration] = &[
         "budget.day_admission",
         include_str!("../../migrations/0015_day_admission_and_reset_remaining.sql"),
     ),
+    // A table has a `pg_class` row, so `to_regclass` finds it.
+    Migration::new(
+        "0016_payer_day_shard",
+        "budget.payer_day_shard",
+        include_str!("../../migrations/0016_payer_day_shard.sql"),
+    ),
 ];
 
 /// The app's answer to "does this worker still own this work?", asked inside the transaction that would spend or

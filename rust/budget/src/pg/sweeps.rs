@@ -75,7 +75,7 @@ async fn close_rows(
              SELECT id FROM budget.reservation
               WHERE charge IS NULL AND {pred}
               ORDER BY created_at, id LIMIT $2
-                FOR NO KEY UPDATE),
+                FOR NO KEY UPDATE SKIP LOCKED),
          closed AS (
          UPDATE budget.reservation r
             SET charge = 'unknown', ended = 'lost', settled_at = $3

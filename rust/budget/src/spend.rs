@@ -41,6 +41,8 @@ pub struct Spend {
 pub struct Cancel {
     off: Arc<AtomicBool>,
     #[cfg(any(feature = "pg", feature = "fakes"))]
+    notify: Arc<tokio::sync::Notify>,
+    #[cfg(any(feature = "pg", feature = "fakes"))]
     hub: Arc<Hub>,
 }
 
@@ -52,13 +54,15 @@ impl fmt::Debug for Cancel {
 
 impl Cancel {
     /// From now on every call begun through the paired Spend, or a clone of it, or a cap opened
-    /// under it, is refused `Stopped::Cancelled` for $0. A call already past its cancel poll
-    /// finishes and is paid: budget never abandons money it has already let out. Idempotent, and
-    /// never waits.
+    /// under it, is refused `Stopped::Cancelled` for $0. Also wakes any in-flight observer of
+    /// [`Spend::cancelled`] immediately. Idempotent, and never waits.
     pub fn now(&self) {
         self.off.store(true, Ordering::SeqCst);
         #[cfg(any(feature = "pg", feature = "fakes"))]
-        self.hub.wake_all_route_waiters();
+        {
+            self.notify.notify_waiters();
+            self.hub.wake_all_route_waiters();
+        }
     }
 }
 
@@ -161,6 +165,33 @@ impl Spend {
         { *crate::util::lock(&self.day_refusal) }
         #[cfg(not(any(feature = "pg", feature = "fakes")))]
         { self.absurd() }
+    }
+
+    /// Whether this `Spend` (or any enclosing scope it was derived from) has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        #[cfg(any(feature = "pg", feature = "fakes"))]
+        {
+            self.inner.cancel.cancelled()
+        }
+        #[cfg(not(any(feature = "pg", feature = "fakes")))]
+        {
+            self.absurd()
+        }
+    }
+
+    /// Resolves once this `Spend` (or any enclosing scope it was derived from) is cancelled.
+    /// Never resolves for an uncancellable `Spend`. Lets a transport (such as `ai-client`) abort
+    /// an in-flight HTTP request promptly on `Cancel::now()` instead of hanging until timeout,
+    /// while settling `Actual::Unknown` whenever bytes may already have been flushed.
+    pub async fn cancelled(&self) {
+        #[cfg(any(feature = "pg", feature = "fakes"))]
+        {
+            self.inner.cancel.wait_cancelled().await;
+        }
+        #[cfg(not(any(feature = "pg", feature = "fakes")))]
+        {
+            self.absurd()
+        }
     }
 
     /// Whether the soft allocation behind this `Spend` has reached its target, counting all held

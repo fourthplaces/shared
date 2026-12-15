@@ -413,7 +413,7 @@ async fn settle_past_its_lock_bound(fx: &Fixture) {
     started_rx.await.must_with("the call started");
     let tx = hold_rows(
         fx,
-        &lock_sql("payer_day", "payer", "NO KEY UPDATE"),
+        &lock_sql("payer_day_shard", "payer", "NO KEY UPDATE"),
         payer.uuid(),
     )
     .await;
@@ -443,7 +443,8 @@ pub(super) async fn c39(fx: &Fixture) {
     // The wait columns name the row that waited: with another connection holding ONE of allowance,
     // meter or payer_day, reserve, settle and void each report that wait over 150 ms and the other
     // two near zero.
-    let u = fx.unit(usd(1_000_000), usd(500_000)).await;
+    let payer = fx.capped_payer(DayCap::Limited(usd(10_000_000))).await;
+    let u = fx.unit_for(payer, usd(1_000_000), usd(500_000)).await;
     let route = u.route();
     let log = SpanLog::default();
     let guard = log.install();

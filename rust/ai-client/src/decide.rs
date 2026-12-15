@@ -287,6 +287,10 @@ where
                 ctx.watch.failed(1, Trouble::OurSetup);
                 refused(ctx, check, mode, digest, Refusal { why, shut, sent: true }, vec![paid_ref])
             }
+            Ending::Cancelled => {
+                ctx.watch.failed(1, Trouble::Money);
+                Err(Unanswered::new(Reason::BudgetStopped(budget::Stopped::Cancelled), vec![paid_ref]))
+            }
         },
         Attempt::Replied { reply, paid_ref } => {
             if reply.served_as.as_deref().is_some_and(|served| !JEV_1_13.reported_as(served)) {

@@ -592,19 +592,29 @@ impl Reader {
                     (Some((s_spent, s_unconf)), (r_counted, r_unconf), Table::Meter)
                 }
                 Counted::PayerDay(payer, day) => {
-                    let (declared, s_spent, s_unconf, r_counted, r_unconf): (
+                    let (declared, has_rows, s_spent, s_unconf, r_counted, r_unconf): (
                         bool,
-                        Option<String>,
-                        Option<String>,
+                        bool,
+                        String,
+                        String,
                         String,
                         String,
                     ) = sqlx::query_as(
                         "SELECT p.payer IS NOT NULL,
-                                d.spent_micro_usd::text, d.unconfirmed_micro_usd::text,
+                                (d.payer IS NOT NULL OR s.shard_rows > 0) AS has_rows,
+                                (coalesce(d.spent_micro_usd, 0::numeric) + s.spent)::text,
+                                (coalesce(d.unconfirmed_micro_usd, 0::numeric) + s.unconf)::text,
                                 r.counted, r.unconfirmed
                            FROM (SELECT $1::uuid AS payer, $2::date AS day) q
                            LEFT JOIN budget.payer p ON p.payer = q.payer
                            LEFT JOIN budget.payer_day d ON d.payer = q.payer AND d.day = q.day
+                           CROSS JOIN (
+                               SELECT count(*)::bigint AS shard_rows,
+                                      coalesce(sum(spent_micro_usd), 0::numeric) AS spent,
+                                      coalesce(sum(unconfirmed_micro_usd), 0::numeric) AS unconf
+                                 FROM budget.payer_day_shard
+                                WHERE payer = $1 AND day = $2
+                           ) s
                            CROSS JOIN (
                                SELECT coalesce(sum(counted_micro_usd), 0)::text AS counted,
                                       coalesce(sum(unconfirmed_micro_usd), 0)::text AS unconfirmed
@@ -620,11 +630,7 @@ impl Reader {
                     if !declared {
                         return Err(missing);
                     }
-                    let stored = match (s_spent, s_unconf) {
-                        (Some(s), Some(u)) => Some((s, u)),
-                        (None, None) => None,
-                        _ => return Err(ReadError::Ledger(corrupt(Table::PayerDay))),
-                    };
+                    let stored = has_rows.then_some((s_spent, s_unconf));
                     (stored, (r_counted, r_unconf), Table::PayerDay)
                 }
             };
@@ -720,19 +726,19 @@ impl PgLedger {
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| read_fault(e, Table::Meter))?;
-        // Read generation and ambient_overrun together; a missing row means day 0, nothing ambient.
-        let pd: Option<(i32, String)> = sqlx::query_as(
-            "SELECT generation, ambient_overrun_micro_usd::text FROM budget.payer_day WHERE payer = $1 AND day = $2",
+        // Read generation (from payer_day) and total ambient_overrun across payer_day + payer_day_shard.
+        let (gen, ambient_overrun_text): (i32, String) = sqlx::query_as(
+            "SELECT coalesce((SELECT generation FROM budget.payer_day WHERE payer = $1 AND day = $2), 0),
+                    (coalesce((SELECT ambient_overrun_micro_usd FROM budget.payer_day WHERE payer = $1 AND day = $2), 0::numeric)
+                     + coalesce((SELECT sum(ambient_overrun_micro_usd) FROM budget.payer_day_shard WHERE payer = $1 AND day = $2), 0::numeric))::text",
         )
         .bind(p.uuid())
         .bind(day.date())
-        .fetch_optional(&mut *conn)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| read_fault(e, Table::PayerDay))?;
-        let (gen, ambient_overrun) = match pd {
-            Some((g, n)) => (g, usd_of_numeric(&n, Table::PayerDay).map_err(ReadError::Ledger)?),
-            None => (0i32, Usd::ZERO),
-        };
+        let ambient_overrun =
+            usd_of_numeric(&ambient_overrun_text, Table::PayerDay).map_err(ReadError::Ledger)?;
         // gen=0: period covers the whole day, same scan already done.
         // gen>0: sum only the active generation's counted column; no need for the full bucket breakdown.
         let counted_this_period = if gen == 0 {

@@ -118,7 +118,8 @@ fn takes(c: Call) -> &'static [(Row, Take)] {
             (PayerDay, Nku),
             (Reservation, Nku),
         ],
-        Call::SettleUnknown | Call::Sweep => &[(Reservation, Nku)],
+        Call::SettleUnknown => &[(Reservation, Nku)],
+        Call::Sweep => &[],
         Call::SettleFinal | Call::VoidOther | Call::Reads => &[],
         Call::Tombstone => &[(Allowance, KeyShare), (Leaf, KeyShare)],
         Call::OpenCap => &[(Allowance, KeyShare)],
@@ -153,8 +154,9 @@ struct Rig {
 }
 
 async fn rig(fx: &Fixture, call: Call) -> Rig {
-    // A nested leaf under a root: the chain every call walks is two meters deep.
-    let unit = fx.unit(usd(1_000_000), usd(500_000)).await;
+    // A nested leaf under a root under a limited payer so Row::PayerDay exercises budget.payer_day.
+    let payer = fx.capped_payer(crate::ids::DayCap::Limited(usd(10_000_000))).await;
+    let unit = fx.unit_for(payer, usd(1_000_000), usd(500_000)).await;
     let open = admit(fx, &unit.route(), 100).await;
     if matches!(call, Call::SettleFinal) {
         settle(fx, &open, stated(10)).await.must();
@@ -185,7 +187,7 @@ fn target(r: &Rig, row: Row) -> (&'static str, &'static str, Uuid) {
 type Done<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 
 /// The call, as a future that says whether it did what the rig expects once it is let through.
-fn run<'a>(fx: &'a Fixture, r: &'a Rig, call: Call) -> Done<'a> {
+fn run<'a>(fx: &'a Fixture, r: &'a Rig, call: Call, sweep_closed: u64) -> Done<'a> {
     let route = r.unit.route();
     fn said<T: std::fmt::Debug, E: std::fmt::Debug>(
         got: Result<T, E>,
@@ -249,7 +251,7 @@ fn run<'a>(fx: &'a Fixture, r: &'a Rig, call: Call) -> Done<'a> {
                         nz(10),
                     )
                     .await,
-                |s| s.closed == 1,
+                |s| s.closed == sweep_closed,
             ),
             Call::OpenCap => said(fx.engine.open_cap(r.unit.aid, &r.key).await, |_| true),
             Call::OpenNested => said(fx.engine.open_nested(r.unit.root, usd(10), None).await, |_| true),
@@ -288,7 +290,12 @@ async fn matrix(fx: &Fixture) {
                 let rig = rig(fx, call).await;
                 let (table, key, id) = target(&rig, row);
                 let tx = hold_rows(fx, &lock_sql(table, key, held.sql()), id).await;
-                let mut f = run(fx, &rig, call);
+                let sweep_closed = if row == Row::Reservation && held.blocks(Take::Nku) {
+                    0
+                } else {
+                    1
+                };
+                let mut f = run(fx, &rig, call, sweep_closed);
                 let first = tokio::time::timeout(Duration::from_millis(200), &mut f).await;
                 match (first, expect_block) {
                     (Ok(done), false) => done.must_with(&what),

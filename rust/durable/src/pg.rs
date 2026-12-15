@@ -344,11 +344,8 @@ async fn lease_delivery(
 async fn source_claim(
     tx: &mut Transaction<'_, Pg>,
     build: &str,
-    source: Option<&dyn crate::engine::ErasedSource>,
+    source: &dyn crate::engine::ErasedSource,
 ) -> Result<Option<Claim>, Error> {
-    let Some(source) = source else {
-        return Ok(None);
-    };
     let Some((key, name, payload)) = source.take(tx, build).await? else {
         return Ok(None);
     };
@@ -416,24 +413,41 @@ async fn claim_work(
         tx.commit().await?;
         return Ok(Some(claim));
     }
-    // Queue empty — try the source gate if one was provided.
+    // Queue empty — commit the read-only probe so we release any transient SKIP LOCKED scan lock
+    // (a row that changed during the scan is locked, rechecked, and excluded) without inflating
+    // pg_stat_database.xact_rollback, and so the source never inherits a delivery lock.
+    tx.commit().await?;
     let Some(gate) = gate else {
         return Ok(None);
     };
-    // An empty SKIP LOCKED result can still hold a row lock: a row that changes during the
-    // scan is locked, rechecked and left out. The source must not inherit that delivery lock,
-    // which would block its owner and put execution ahead of the source's earlier locks.
-    tx.rollback().await?;
+    // Fast-path check before acquiring a second connection (do not hold the gate read lock across
+    // pool.begin(), or a saturated pool could delay shutdown's gate.write()).
+    if gate.read().await.is_none() {
+        return Ok(None);
+    }
     let mut tx = pool.begin().await?;
     let guard = gate.read().await;
-    let result = source_claim(&mut tx, build, guard.as_deref()).await;
+    let Some(source) = guard.as_deref() else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    let result = source_claim(&mut tx, build, source).await;
     match result {
         Ok(Some(claim)) => {
             tx.commit().await?;
             Ok(Some(claim))
         }
         Ok(None) => {
-            tx.rollback().await?;
+            // Only roll back if the source actually wrote to the transaction (assigned an XID) or
+            // left the transaction aborted (`25P02`); read-only idle probes commit cleanly so they
+            // do not drive xact_rollback storms.
+            match sqlx::query_scalar::<_, bool>("SELECT pg_current_xact_id_if_assigned() IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await
+            {
+                Ok(false) => tx.commit().await?,
+                Ok(true) | Err(_) => tx.rollback().await?,
+            }
             Ok(None)
         }
         Err(e) => {

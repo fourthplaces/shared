@@ -66,7 +66,8 @@ impl CallStarts {
     }
 
     /// Gates entry, then pays through [`Spend::pay`]. Returns `Stopped::Cancelled` if the gate is
-    /// closed before the first poll of the pay future. Bounds identical to `Spend::pay`.
+    /// closed before the first poll of the pay future, or if `spend` is cancelled before admission.
+    /// Bounds identical to `Spend::pay`.
     pub async fn pay<T, E, F, Fut>(
         &self,
         spend: &Spend,
@@ -79,8 +80,8 @@ impl CallStarts {
         T: budget::Metered<Kind = budget::Repeatable> + Send + 'static,
         E: budget::MeteredErr + Send + 'static,
     {
-        // Closed before first poll → no hold taken, no ledger row, Cancelled.
-        match self.start(spend.pay(price, call)).await {
+        // Closed or cancelled before first poll → no hold taken, no ledger row, Cancelled.
+        match self.start_until(spend.pay(price, call), spend.cancelled()).await {
             None => Err(PayError::Stopped(Stopped::Cancelled)),
             Some(r) => r,
         }
@@ -97,7 +98,16 @@ impl CallStarts {
     /// lock, then releases the lock and lets the future run freely. Returns `None` if the gate is
     /// closed before the first poll. Never holds the gate lock across an await.
     async fn start<F: Future>(&self, future: F) -> Option<F::Output> {
+        self.start_until(future, std::future::pending()).await
+    }
+
+    async fn start_until<F: Future, C: Future<Output = ()>>(
+        &self,
+        future: F,
+        cancel: C,
+    ) -> Option<F::Output> {
         let mut future = std::pin::pin!(future);
+        let mut cancel = std::pin::pin!(cancel);
         let mut rx = self.0.subscribe();
 
         loop {
@@ -105,6 +115,9 @@ impl CallStarts {
             // borrow_and_update marks the current value as seen so changed().await waits for
             // the NEXT change, not the value already observed.
             let step = std::future::poll_fn(|cx| {
+                if cancel.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Step::Closed);
+                }
                 let borrow = rx.borrow_and_update();
                 Poll::Ready(match *borrow {
                     Kind::Closed => Step::Closed,
@@ -119,11 +132,24 @@ impl CallStarts {
                 // Future completed on its first poll.
                 Step::FirstPoll(Poll::Ready(v)) => return Some(v),
                 // Admitted: future is pending. Run freely to completion regardless of later
-                // pause or close.
+                // pause or close (in-flight cancellation is handled inside the paid closure so
+                // receipts are never dropped).
                 Step::FirstPoll(Poll::Pending) => return Some(future.await),
-                // Gate is paused: wait for the next state change, then re-check.
+                // Gate is paused: wait for the next state change or cancellation, then re-check.
                 Step::Wait => {
-                    if rx.changed().await.is_err() {
+                    let mut changed = std::pin::pin!(rx.changed());
+                    let keep_going = std::future::poll_fn(|cx| {
+                        if cancel.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(false);
+                        }
+                        match changed.as_mut().poll(cx) {
+                            Poll::Ready(Ok(())) => Poll::Ready(true),
+                            Poll::Ready(Err(_)) => Poll::Ready(false),
+                            Poll::Pending => Poll::Pending,
+                        }
+                    })
+                    .await;
+                    if !keep_going {
                         return None;
                     }
                 }

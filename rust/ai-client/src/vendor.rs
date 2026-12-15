@@ -36,6 +36,10 @@ pub(crate) enum Ending {
     /// Something WE own is wrong, so another model would not fix it and a paid fall-through would only hide it.
     /// `shut`: also close this vendor's window, because a person must fix it.
     Ours { why: OurSide, shut: bool },
+    /// The caller's `budget::Spend` was cancelled while this attempt was already in flight: the HTTP
+    /// future was dropped promptly and settled `Unknown` (never falsely `$0`), and the verb must
+    /// stop immediately without trying another model.
+    Cancelled,
 }
 
 /// What a failed paid request means, decided by the adapter that read it: what the verb does next AND what budget
@@ -52,6 +56,12 @@ impl RequestFailed {
     /// the cost is unknown, never free.
     pub(crate) fn gave_up() -> RequestFailed {
         RequestFailed { ending: Ending::World, cost: FailCost::unknown() }
+    }
+
+    /// The caller's `budget::Spend` was cancelled while the HTTP request was in flight. The socket/stream
+    /// was dropped immediately; because bytes may already have been flushed, the cost is unknown, never free.
+    pub(crate) fn cancelled() -> RequestFailed {
+        RequestFailed { ending: Ending::Cancelled, cost: FailCost::unknown() }
     }
 }
 

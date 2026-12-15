@@ -166,11 +166,14 @@ async fn reserve_waits() {
             w.samples
         );
     }
-    let (counted, rows): (i64, i64) =
-        sqlx::query_as("SELECT (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day), (SELECT coalesce(sum(counted_micro_usd),0)::bigint FROM budget.reservation_charge)")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (counted, rows): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day)
+              + (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day_shard),
+                (SELECT coalesce(sum(counted_micro_usd),0)::bigint FROM budget.reservation_charge)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         counted, rows,
         "the sampler's load left the counters equal to the rows"

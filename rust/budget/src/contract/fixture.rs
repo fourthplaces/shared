@@ -597,13 +597,19 @@ async fn pg_laws(fx: &Fixture) {
            (SELECT max_micro_usd FROM budget.allowance_cap c WHERE c.allowance = a.allowance)
            + {past} + (SELECT coalesce(sum(overrun_micro_usd),0) FROM budget.meter m WHERE m.allowance = a.allowance)"
     );
-    let laws: [(&str, &str); 6] = [
+    let laws: [(&str, &str); 7] = [
         ("L1 settled_at null iff open", "SELECT id::text FROM budget.reservation WHERE (settled_at IS NULL) <> (charge IS NULL)"),
         (
-            "L2 payer_day counters = sum(rows)",
+            "L2 payer_day counters = sum(unsharded rows)",
             "SELECT d.payer::text FROM budget.payer_day d WHERE
-               d.spent_micro_usd <> (SELECT coalesce(sum(counted_micro_usd),0) FROM budget.reservation_charge r WHERE r.payer = d.payer AND r.day = d.day)
-            OR d.unconfirmed_micro_usd <> (SELECT coalesce(sum(unconfirmed_micro_usd),0) FROM budget.reservation_charge r WHERE r.payer = d.payer AND r.day = d.day)",
+               d.spent_micro_usd <> (SELECT coalesce(sum(rc.counted_micro_usd),0) FROM budget.reservation_charge rc JOIN budget.reservation r ON r.id = rc.id WHERE rc.payer = d.payer AND rc.day = d.day AND r.day_shard IS NULL)
+            OR d.unconfirmed_micro_usd <> (SELECT coalesce(sum(rc.unconfirmed_micro_usd),0) FROM budget.reservation_charge rc JOIN budget.reservation r ON r.id = rc.id WHERE rc.payer = d.payer AND rc.day = d.day AND r.day_shard IS NULL)",
+        ),
+        (
+            "L2 payer_day_shard counters = sum(sharded rows)",
+            "SELECT s.payer::text FROM budget.payer_day_shard s WHERE
+               s.spent_micro_usd <> (SELECT coalesce(sum(rc.counted_micro_usd),0) FROM budget.reservation_charge rc JOIN budget.reservation r ON r.id = rc.id WHERE rc.payer = s.payer AND rc.day = s.day AND r.day_shard = s.shard)
+            OR s.unconfirmed_micro_usd <> (SELECT coalesce(sum(rc.unconfirmed_micro_usd),0) FROM budget.reservation_charge rc JOIN budget.reservation r ON r.id = rc.id WHERE rc.payer = s.payer AND rc.day = s.day AND r.day_shard = s.shard)",
         ),
         (
             "allowance counters = sum(rows)",

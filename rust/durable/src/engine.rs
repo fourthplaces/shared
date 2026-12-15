@@ -28,6 +28,9 @@ pub trait PgRootSource: Send + Sync + 'static {
     type Event: Event;
     /// Called inside the claim transaction. Returning `Some` stages a fresh root in that same
     /// transaction; commit happens only if the ordinary delivery is also leased successfully.
+    /// Returning `Ok(None)` commits read-only transactions (no XID assigned) to avoid rollback
+    /// storms, so implementations must not emit `NOTIFY` or other non-XID side effects before
+    /// returning `Ok(None)`.
     ///
     /// Every lock taken here must rank before `durable.admission` in `ci/lock-order.toml`: Durable
     /// admits the returned root after this returns. Do not admit a root on `tx` or lock an

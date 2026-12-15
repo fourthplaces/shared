@@ -12,31 +12,134 @@ use chrono::{DateTime, Utc};
 use crate::ids::{AnyPayer, DayCap};
 
 /// Polled ONCE per call, after admission and before `call` is invoked. true: the hold is voided,
-/// `Stopped::Cancelled`, $0. A cancel during an in-flight call is ignored.
+/// `Stopped::Cancelled`, $0. Also observable while a call is in flight via [`crate::Spend::cancelled`].
 #[derive(Clone)]
-pub struct CancelCheck(Arc<dyn Fn() -> bool + Send + Sync>);
+pub struct CancelCheck {
+    check: Arc<dyn Fn() -> bool + Send + Sync>,
+    wait: CancelWait,
+}
+
+#[derive(Clone)]
+enum CancelWait {
+    Never,
+    Custom,
+    Flagged {
+        notify: Arc<tokio::sync::Notify>,
+        parent: Option<Arc<CancelWait>>,
+    },
+}
+
+impl CancelWait {
+    fn collect(&self, notifies: &mut Vec<Arc<tokio::sync::Notify>>, has_custom: &mut bool) {
+        match self {
+            CancelWait::Never => {}
+            CancelWait::Custom => *has_custom = true,
+            CancelWait::Flagged { notify, parent } => {
+                notifies.push(Arc::clone(notify));
+                if let Some(parent) = parent {
+                    parent.collect(notifies, has_custom);
+                }
+            }
+        }
+    }
+}
 
 impl CancelCheck {
     pub fn never() -> Self {
-        CancelCheck(Arc::new(|| false))
+        CancelCheck {
+            check: Arc::new(|| false),
+            wait: CancelWait::Never,
+        }
     }
 
     pub fn from_fn(f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        CancelCheck(Arc::new(f))
+        CancelCheck {
+            check: Arc::new(f),
+            wait: CancelWait::Custom,
+        }
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        (self.0)()
+        (self.check)()
+    }
+
+    /// Evaluates `self.cancelled()` without unwinding: a panicking custom `CancelCheck` fails
+    /// closed (returns `true`) and logs, so in-flight observers never kill a paying task and
+    /// drop its `PaidRef` receipt.
+    fn cancelled_or_panicked(&self) -> bool {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.cancelled())) {
+            Ok(flag) => flag,
+            Err(_) => {
+                tracing::error!("a CancelCheck panicked while observing cancellation; treating as cancelled");
+                true
+            }
+        }
     }
 
     /// The one rule by which a child scope (a nested cap, a switched Spend) is stopped: by its own
     /// flag, and by whatever stops its parent. Written once so the two children cannot disagree
     /// about whether a parent's cancel reaches them.
-    pub(crate) fn flagged(flag: Arc<AtomicBool>, parent: Option<CancelCheck>) -> CancelCheck {
+    pub(crate) fn flagged(
+        flag: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+        parent: Option<CancelCheck>,
+    ) -> CancelCheck {
         match parent {
-            None => CancelCheck::from_fn(move || flag.load(Ordering::SeqCst)),
+            None => CancelCheck {
+                check: Arc::new(move || flag.load(Ordering::SeqCst)),
+                wait: CancelWait::Flagged {
+                    notify,
+                    parent: None,
+                },
+            },
             Some(parent) => {
-                CancelCheck::from_fn(move || flag.load(Ordering::SeqCst) || parent.cancelled())
+                let parent_wait = Arc::new(parent.wait.clone());
+                CancelCheck {
+                    check: Arc::new(move || flag.load(Ordering::SeqCst) || parent.cancelled()),
+                    wait: CancelWait::Flagged {
+                        notify,
+                        parent: Some(parent_wait),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Resolves once `self.cancelled()` becomes true (or panics, failing closed). Instant
+    /// (Notify-backed, zero polling) for `Cancel::now()` and `with_work`/`with_cap` drop chains;
+    /// falls back to 25 ms polling only when a custom `CancelCheck::from_fn` sits at the root.
+    pub(crate) async fn wait_cancelled(&self) {
+        if self.cancelled_or_panicked() {
+            return;
+        }
+        let mut notifies = Vec::new();
+        let mut has_custom = false;
+        self.wait.collect(&mut notifies, &mut has_custom);
+        if notifies.is_empty() && !has_custom {
+            std::future::pending::<()>().await;
+            return;
+        }
+        loop {
+            let mut futs: Vec<_> = notifies.iter().map(|n| Box::pin(n.notified())).collect();
+            for fut in &mut futs {
+                fut.as_mut().enable();
+            }
+            if self.cancelled_or_panicked() {
+                return;
+            }
+            let any_notify = async {
+                if futs.is_empty() {
+                    std::future::pending::<()>().await;
+                } else {
+                    let (_out, _idx, _rest) = futures_util::future::select_all(futs).await;
+                }
+            };
+            if has_custom {
+                match tokio::time::timeout(Duration::from_millis(25), any_notify).await {
+                    Ok(()) | Err(_) => {}
+                }
+            } else {
+                any_notify.await;
             }
         }
     }

@@ -133,19 +133,34 @@ where
         let model = spec.model;
         let give_up = spec.give_up;
         let bound = give_up.duration();
+        let cancel_spend = spend.clone();
         let paid = call_starts.pay(&spend, spec.hold, move || async move {
             let watch = clock.stopwatch();
-            let inside: Inside<R> = match tokio::time::timeout(bound, send()).await {
-                Ok(Ok(reply)) => {
+            let outcome = race_cancel(cancel_spend.cancelled(), tokio::time::timeout(bound, send())).await;
+            let inside: Inside<R> = match outcome {
+                Race::Cancelled => {
+                    // `send()` was dropped immediately (closing the HTTP/2 stream or TCP socket
+                    // instead of hanging up to 120s). Because bytes may already have been flushed,
+                    // `RequestFailed::cancelled()` settles `Unknown`, never `$0`.
+                    tracing::info!(
+                        name: "ai_client.cancelled_in_flight",
+                        vendor = model.vendor().label(),
+                        model = %model,
+                        elapsed_ms = ms(watch.elapsed()),
+                    );
+                    let failed = RequestFailed::cancelled();
+                    Err(MeteredFailure::new((failed.ending, watch.elapsed()), failed.cost))
+                }
+                Race::Finished(Ok(Ok(reply))) => {
                     let cost = reply.bill().call();
                     Ok(MeteredReply::new((reply, watch.elapsed()), cost))
                 }
                 // The vendor file that read the failure decided both what the verb does next and what budget
                 // books: unknown unless that vendor quoted a sentence (design 2.4 item 12).
-                Ok(Err(failed)) => Err(MeteredFailure::new((failed.ending, watch.elapsed()), failed.cost)),
+                Race::Finished(Ok(Err(failed))) => Err(MeteredFailure::new((failed.ending, watch.elapsed()), failed.cost)),
                 // The only place `ai_client.give_up` is logged: the attempt's OWN time limit fired. A vendor's
                 // connect timeout is a `NoReply` and is not a give-up.
-                Err(_) => {
+                Race::Finished(Err(_)) => {
                     tracing::warn!(
                         name: "ai_client.give_up",
                         vendor = model.vendor().label(),
@@ -177,7 +192,8 @@ where
             }
             Err(PayError::Call { error, paid_ref }) => {
                 let (ending, elapsed) = error.into_inner();
-                report(&spec, &recorded, "failed", abandoned, elapsed, paid_ref);
+                let outcome = if matches!(ending, Ending::Cancelled) { "cancelled" } else { "failed" };
+                report(&spec, &recorded, outcome, abandoned, elapsed, paid_ref);
                 watch.emit(&CallEvent::AttemptPaid { request: spec.request, model: spec.model, receipt: paid_ref });
                 Attempt::Failed { ending, paid_ref }
             }
@@ -209,6 +225,26 @@ where
             Attempt::Lost
         }
     }
+}
+
+enum Race<T> {
+    Cancelled,
+    Finished(T),
+}
+
+async fn race_cancel<F: Future>(cancel: impl Future<Output = ()>, fut: F) -> Race<F::Output> {
+    let mut cancel = std::pin::pin!(cancel);
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if cancel.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Race::Cancelled);
+        }
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(out) => std::task::Poll::Ready(Race::Finished(out)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
 }
 
 fn ms(d: Duration) -> u64 {

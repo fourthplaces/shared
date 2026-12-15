@@ -189,6 +189,7 @@ fn finish_hearing(inner: &Inner, lead: &Model, mut receipts: Vec<PaidRef>, made:
                     tracing::error!(name: "ai_client.account", vendor = lead.vendor().label(), why = why.words());
                     ended(TranscribeReason::OnOurSide(why), receipts)
                 }
+                Ending::Cancelled => ended(TranscribeReason::BudgetStopped(budget::Stopped::Cancelled), receipts),
             }
         }
         Attempt::Replied { reply, paid_ref } => {

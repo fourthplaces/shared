@@ -133,7 +133,8 @@ async fn main() {
             orphans_over_in_flight += (orphans - in_flight_total).max(0);
             let (held,): (i64,) = sqlx::query_as("SELECT coalesce(sum(held_micro_usd),0)::bigint FROM budget.reservation WHERE charge IS NULL").fetch_one(&pool).await.unwrap();
             let (counted,): (i64,) = sqlx::query_as(
-                "SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day",
+                "SELECT (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day)
+                      + (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day_shard)",
             )
             .fetch_one(&pool)
             .await
@@ -161,7 +162,8 @@ async fn main() {
                 .await
                 .unwrap();
             let (after,): (i64,) = sqlx::query_as(
-                "SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day",
+                "SELECT (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day)
+                      + (SELECT coalesce(sum(spent_micro_usd),0)::bigint FROM budget.payer_day_shard)",
             )
             .fetch_one(&pool)
             .await

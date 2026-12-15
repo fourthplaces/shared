@@ -162,11 +162,13 @@ impl Spend {
     /// own check) has already cancelled.
     pub(super) fn switched(&self) -> (Spend, Cancel) {
         let off = Arc::new(AtomicBool::new(false));
-        let cancel = CancelCheck::flagged(off.clone(), Some(self.cancel().clone()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancelCheck::flagged(off.clone(), notify.clone(), Some(self.cancel().clone()));
         (
             self.derive(cancel, self.admit().clone()),
             Cancel {
                 off,
+                notify,
                 hub: self.inner.hub.clone(),
             },
         )
