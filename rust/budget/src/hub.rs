@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::{select, Either};
 use tokio::sync::{mpsc, Notify};
 
 use crate::config::{Backoff, CancelCheck, Clock, Pending};
-use crate::engine::{Engine, PendingClose, Route, SettleError, Weighed};
+use crate::engine::{Charged, Engine, PendingClose, Route, SettleError, Settlement, Voided, Weighed};
 use crate::errors::{Exhausted, Limit};
+use crate::ids::MeterId;
 use crate::usd::Usd;
 
 /// Counters every `flush` reads. `in_flight` is read BEFORE the outbox counters because a task
@@ -126,152 +128,308 @@ enum Envelope {
     Close {
         engine: Arc<dyn Engine>,
         item: PendingClose,
-        active_hold: Option<ActiveHold>,
+        hold: Option<RouteHold>,
     },
     /// Test hook: the outbox thread exits at once (C51g).
     #[cfg(feature = "fakes")]
     Kill,
 }
 
-struct RouteHoldState {
-    active_micro_usd: u64,
-    pending_reserves_micro_usd: u64,
-    release_seq: u64,
-    waiters: usize,
-    notify: Arc<Notify>,
+/// Whether a completed (or abandoned) close may have freed headroom in the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseOutcome {
+    /// A stated settle or released/already-closed void committed: ledger counters moved (or may
+    /// have moved on a lost-reply retry), so waiting siblings should observe a release bump and
+    /// retry admission.
+    MayHaveFreed,
+    /// No headroom was freed: `Unknown` close (Rule U keeps the hold counted), `Tombstoned` or
+    /// `NotYours` void (no row existed for this attempt), or a terminal bug / dead-outbox orphan
+    /// that left the row for the sweep. Waiters re-evaluate without bumping `release_seq`.
+    NoHeadroomFreed,
 }
 
-/// Shared per-route hold tracker held by both [`Hub`] and [`ActiveHold`]/[`PendingReserve`]
-/// without referencing `Hub::tx` (preventing any `Arc` cycle with the outbox channel).
+impl CloseOutcome {
+    pub(crate) fn of_settle(settlement: Settlement) -> Self {
+        match settlement {
+            Settlement::Closed {
+                charged: Charged::Amount(_),
+                ..
+            }
+            | Settlement::Corrected { .. }
+            | Settlement::AlreadyClosed {
+                charged: Charged::Amount(_),
+            } => CloseOutcome::MayHaveFreed,
+            Settlement::Closed {
+                charged: Charged::Unknown,
+                ..
+            }
+            | Settlement::AlreadyClosed {
+                charged: Charged::Unknown,
+            } => CloseOutcome::NoHeadroomFreed,
+        }
+    }
+
+    pub(crate) fn of_void(voided: Voided) -> Self {
+        match voided {
+            Voided::Released { .. } | Voided::AlreadyClosed => CloseOutcome::MayHaveFreed,
+            Voided::Tombstoned | Voided::NotYours => CloseOutcome::NoHeadroomFreed,
+        }
+    }
+}
+
+struct RouteHoldState {
+    /// Sum of admitted (or fault-voiding) in-flight holds on this route (`u128` so many large
+    /// holds can never saturate `u64`).
+    active_micro_usd: u128,
+    /// Count of live `Active` tokens on this route (keeps the entry pinned while any hold exists).
+    active_count: usize,
+    /// In-flight `engine.reserve` attempts on this route: `(pending_id, hold_micro_usd)`.
+    /// Only attempts with `pending_id <= cutoff_id` could causally have committed in the ledger
+    /// before a refusal observed at `cutoff_id`.
+    pending: Vec<(u64, u64)>,
+    /// Hub-wide monotonic release sequence of the last headroom-freeing close on this route,
+    /// seeded from `RouteHolds::release_seq` (never reset to `0` on prune/recreate).
+    last_release_seq: u64,
+    /// Number of tasks currently waiting in `wait_for_room` on this route.
+    waiters: usize,
+    /// Notified when an `Active` hold completes (release or retire) or on cancel broadcast.
+    active_notify: Arc<Notify>,
+    /// Notified ONLY when a `Pending` reserve resolves (refused/dropped or promoted to `Active`).
+    /// Waiters woken here re-evaluate in-memory and never issue a ledger RPC unless
+    /// `last_release_seq` actually advanced.
+    pending_notify: Arc<Notify>,
+}
+
+impl RouteHoldState {
+    fn new(current_release_seq: u64) -> Self {
+        Self {
+            active_micro_usd: 0,
+            active_count: 0,
+            pending: Vec::new(),
+            last_release_seq: current_release_seq,
+            waiters: 0,
+            active_notify: Arc::new(Notify::new()),
+            pending_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.active_count == 0 && self.pending.is_empty() && self.waiters == 0
+    }
+
+    fn causal_pending(&self, cutoff_id: u64) -> (usize, u128) {
+        let mut count = 0usize;
+        let mut sum = 0u128;
+        for &(id, amt) in &self.pending {
+            if id <= cutoff_id {
+                count += 1;
+                sum += u128::from(amt);
+            }
+        }
+        (count, sum)
+    }
+
+    fn remove_pending(&mut self, pending_id: u64) {
+        if let Some(pos) = self.pending.iter().position(|&(id, _)| id == pending_id) {
+            self.pending.swap_remove(pos);
+        } else {
+            tracing::error!(pending_id, "budget pending reserve missing during removal");
+        }
+    }
+
+    fn sub_active(&mut self, route: Route, held_micro_usd: u64) {
+        match self.active_count.checked_sub(1) {
+            Some(n) => self.active_count = n,
+            None => {
+                tracing::error!(?route, "budget active hold count underflow");
+                self.active_count = 0;
+            }
+        }
+        match self.active_micro_usd.checked_sub(u128::from(held_micro_usd)) {
+            Some(v) => self.active_micro_usd = v,
+            None => {
+                tracing::error!(
+                    ?route,
+                    active_micro_usd = self.active_micro_usd,
+                    held_micro_usd,
+                    "budget active hold amount underflow"
+                );
+                self.active_micro_usd = 0;
+            }
+        }
+    }
+}
+
+/// Shared per-route hold tracker held by both [`Hub`] and [`RouteHold`] without referencing
+/// `Hub::tx` (preventing any `Arc` cycle with the outbox channel).
 #[derive(Default)]
 struct RouteHolds {
     map: Mutex<HashMap<Route, RouteHoldState>>,
-    /// Monotonic counter incremented ONLY when an `ActiveHold` is released (meaning Postgres
-    /// actually freed an admitted hold). Read lock-free before `engine.reserve` so a sibling
-    /// that settles and prunes its map entry during the RPC is still detected (zero ABA).
+    /// Hub-wide monotonic counter incremented ONLY when an `Active` hold completes with
+    /// [`CloseOutcome::MayHaveFreed`]. Seeds newly created [`RouteHoldState::last_release_seq`]
+    /// values so pruning and recreating an idle entry cannot suffer an ABA reset to `0`.
     release_seq: AtomicU64,
+    /// Hub-wide monotonic counter assigning causal IDs to in-flight `engine.reserve` attempts.
+    next_pending_id: AtomicU64,
 }
 
 impl RouteHolds {
+    #[cfg(any(all(test, feature = "fakes"), feature = "contract-suite"))]
     fn release_seq(&self) -> u64 {
         self.release_seq.load(Ordering::SeqCst)
     }
 
-    fn begin_pending_reserve(self: &Arc<Self>, route: Route, hold_micro_usd: u64) -> PendingReserve {
-        {
+    fn begin_pending_reserve(self: &Arc<Self>, route: Route, hold_micro_usd: u64) -> (RouteHold, u64) {
+        let (pending_id, release_before) = {
             let mut map = crate::util::lock(&self.map);
-            let entry = map.entry(route).or_insert_with(|| RouteHoldState {
-                active_micro_usd: 0,
-                pending_reserves_micro_usd: 0,
-                release_seq: 0,
-                waiters: 0,
-                notify: Arc::new(Notify::new()),
-            });
-            entry.pending_reserves_micro_usd =
-                entry.pending_reserves_micro_usd.saturating_add(hold_micro_usd);
-        }
-        PendingReserve {
+            let pending_id = self.next_pending_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let current_seq = self.release_seq.load(Ordering::SeqCst);
+            let entry = map
+                .entry(route)
+                .or_insert_with(|| RouteHoldState::new(current_seq));
+            entry.pending.push((pending_id, hold_micro_usd));
+            (pending_id, entry.last_release_seq)
+        };
+        let hold = RouteHold {
             holds: Arc::clone(self),
             route,
-            reserved_micro_usd: hold_micro_usd,
-            disarmed: false,
-        }
+            phase: HoldPhase::Pending { id: pending_id },
+        };
+        (hold, release_before)
     }
 }
 
-/// RAII token held across `engine.reserve(...)` so concurrent siblings seeing Postgres's freshly
-/// committed `unconfirmed_micro_usd` before Tokio polls this task past `.await` still account for
-/// this in-flight admission. Atomically promotes into [`ActiveHold`] on `Reserve::Admitted` with
-/// zero gap; drops and notifies waiters on refusal/error without bumping `release_seq`.
-pub(crate) struct PendingReserve {
-    holds: Arc<RouteHolds>,
-    route: Route,
-    reserved_micro_usd: u64,
-    disarmed: bool,
+enum HoldPhase {
+    /// `engine.reserve` is in flight: counted only as a causal pending reserve (`id <= cutoff_id`).
+    Pending { id: u64 },
+    /// Admitted (or compensating-void after `ReserveError::Ledger` / task abort mid-reserve):
+    /// kept alive until its settle or void completes (including across async outbox retries).
+    Active { micro_usd: u64 },
+    /// Already accounted for and released; `Drop` is a no-op.
+    Released,
 }
 
-impl PendingReserve {
-    pub(crate) fn promote_to_active(mut self, held: Usd) -> ActiveHold {
+/// Single RAII token tracking one call's hold on a [`Route`] from before `engine.reserve` through
+/// completion of its settle or void (including across async outbox retries). Owned by
+/// `CloseGuard` so a task abort mid-reserve atomically promotes it into the compensating void's
+/// active hold instead of dropping it early.
+pub(crate) struct RouteHold {
+    holds: Arc<RouteHolds>,
+    route: Route,
+    phase: HoldPhase,
+}
+
+impl RouteHold {
+    /// Atomically moves this token from `Pending` to `Active` under the route-holds lock (zero
+    /// gap between ledger admission/abort and active-hold tracking) and wakes waiters watching
+    /// pending attempts so they can re-evaluate in memory.
+    pub(crate) fn promote_to_active(mut self, held: Usd) -> RouteHold {
         let held_micro_usd = held.micro_usd();
-        {
+        let pending_id = match self.phase {
+            HoldPhase::Pending { id } => id,
+            HoldPhase::Active { .. } | HoldPhase::Released => {
+                tracing::error!(route = ?self.route, "promote_to_active called on non-pending RouteHold");
+                return self;
+            }
+        };
+        let pending_notify = {
             let mut map = crate::util::lock(&self.holds.map);
-            let entry = map.entry(self.route).or_insert_with(|| RouteHoldState {
-                active_micro_usd: 0,
-                pending_reserves_micro_usd: 0,
-                release_seq: 0,
-                waiters: 0,
-                notify: Arc::new(Notify::new()),
-            });
-            entry.pending_reserves_micro_usd = entry
-                .pending_reserves_micro_usd
-                .saturating_sub(self.reserved_micro_usd);
-            entry.active_micro_usd = entry.active_micro_usd.saturating_add(held_micro_usd);
+            match map.get_mut(&self.route) {
+                Some(entry) => {
+                    entry.remove_pending(pending_id);
+                    entry.active_count += 1;
+                    entry.active_micro_usd += u128::from(held_micro_usd);
+                    Some(Arc::clone(&entry.pending_notify))
+                }
+                None => {
+                    tracing::error!(
+                        route = ?self.route,
+                        pending_id,
+                        "route hold state missing during promote_to_active"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(notify) = pending_notify {
+            self.phase = HoldPhase::Active {
+                micro_usd: held_micro_usd,
+            };
+            notify.notify_waiters();
+        } else {
+            self.phase = HoldPhase::Released;
         }
-        self.disarmed = true;
-        ActiveHold {
-            holds: Arc::clone(&self.holds),
-            route: self.route,
-            held_micro_usd,
+        self
+    }
+
+    /// Completes this hold with the outcome of its ledger close.
+    ///
+    /// [`CloseOutcome::MayHaveFreed`] advances the hub-wide monotonic `release_seq`, updates
+    /// `last_release_seq` for this route, and wakes waiters on `active_notify` to retry.
+    /// [`CloseOutcome::NoHeadroomFreed`] removes the hold and wakes waiters on `active_notify` to
+    /// re-evaluate without advancing `release_seq`.
+    pub(crate) fn finish(mut self, outcome: CloseOutcome) {
+        let phase = std::mem::replace(&mut self.phase, HoldPhase::Released);
+        match phase {
+            HoldPhase::Active { micro_usd } => {
+                self.release_active(micro_usd, outcome == CloseOutcome::MayHaveFreed);
+            }
+            HoldPhase::Pending { id } => self.release_pending(id),
+            HoldPhase::Released => {}
         }
     }
-}
 
-impl Drop for PendingReserve {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        let notify = {
+    fn release_active(&self, held_micro_usd: u64, bump_release_seq: bool) {
+        let active_notify = {
             let mut map = crate::util::lock(&self.holds.map);
+            let next_seq = if bump_release_seq {
+                Some(self.holds.release_seq.fetch_add(1, Ordering::SeqCst) + 1)
+            } else {
+                None
+            };
             let Some(state) = map.get_mut(&self.route) else {
                 return;
             };
-            state.pending_reserves_micro_usd = state
-                .pending_reserves_micro_usd
-                .saturating_sub(self.reserved_micro_usd);
-            let notify = Arc::clone(&state.notify);
-            if state.active_micro_usd == 0
-                && state.pending_reserves_micro_usd == 0
-                && state.waiters == 0
-            {
+            state.sub_active(self.route, held_micro_usd);
+            if let Some(seq) = next_seq {
+                state.last_release_seq = seq;
+            }
+            let notify = Arc::clone(&state.active_notify);
+            if state.is_idle() {
                 map.remove(&self.route);
             }
             notify
         };
-        notify.notify_waiters();
+        active_notify.notify_waiters();
     }
-}
 
-/// RAII token for an admitted in-flight hold on one `Route`. Only minted AFTER `Reserve::Admitted`
-/// and kept alive until `settle` or `void` actually commits in Postgres (including across async
-/// outbox retries), so waiting siblings never count in-flight settlements as irreducible and wake
-/// as soon as headroom is genuinely freed.
-pub(crate) struct ActiveHold {
-    holds: Arc<RouteHolds>,
-    route: Route,
-    held_micro_usd: u64,
-}
-
-impl Drop for ActiveHold {
-    fn drop(&mut self) {
-        let notify = {
+    fn release_pending(&self, pending_id: u64) {
+        let pending_notify = {
             let mut map = crate::util::lock(&self.holds.map);
-            let next_seq = self.holds.release_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let Some(state) = map.get_mut(&self.route) else {
                 return;
             };
-            state.active_micro_usd = state.active_micro_usd.saturating_sub(self.held_micro_usd);
-            state.release_seq = next_seq;
-            let notify = Arc::clone(&state.notify);
-            if state.active_micro_usd == 0
-                && state.pending_reserves_micro_usd == 0
-                && state.waiters == 0
-            {
+            state.remove_pending(pending_id);
+            let notify = Arc::clone(&state.pending_notify);
+            if state.is_idle() {
                 map.remove(&self.route);
             }
             notify
         };
-        notify.notify_waiters();
+        pending_notify.notify_waiters();
+    }
+}
+
+impl Drop for RouteHold {
+    fn drop(&mut self) {
+        let phase = std::mem::replace(&mut self.phase, HoldPhase::Released);
+        match phase {
+            HoldPhase::Released => {}
+            HoldPhase::Pending { id } => self.release_pending(id),
+            // Conservative default: an active hold dropped without `finish(MayHaveFreed)` (e.g.
+            // outbox dead / unwind) retires without claiming headroom was freed.
+            HoldPhase::Active { micro_usd } => self.release_active(micro_usd, false),
+        }
     }
 }
 
@@ -286,17 +444,21 @@ impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         let mut map = crate::util::lock(&self.holds.map);
         if let Some(state) = map.get_mut(&self.route) {
-            state.waiters = state.waiters.saturating_sub(1);
-            if state.active_micro_usd == 0
-                && state.pending_reserves_micro_usd == 0
-                && state.waiters == 0
-            {
+            match state.waiters.checked_sub(1) {
+                Some(n) => state.waiters = n,
+                None => {
+                    tracing::error!(route = ?self.route, "budget waiter count underflow");
+                    state.waiters = 0;
+                }
+            }
+            if state.is_idle() {
                 map.remove(&self.route);
             }
         }
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum WaitOutcome {
     Retry,
     Exhausted,
@@ -322,15 +484,42 @@ fn could_fit_without_unconfirmed(exhausted: Exhausted, weighed: Weighed) -> bool
     settled + asked <= effective_cap_micro(exhausted, weighed)
 }
 
-fn could_fit_after_settle(exhausted: Exhausted, weighed: Weighed, active_micro_usd: u64) -> bool {
-    if exhausted.limit == Limit::Overrun || active_micro_usd == 0 {
+fn could_fit_after_settle(
+    exhausted: Exhausted,
+    weighed: Weighed,
+    reducible_micro_usd: u128,
+) -> bool {
+    if exhausted.limit == Limit::Overrun || reducible_micro_usd == 0 {
         return false;
     }
     let settled = u128::from(exhausted.settled.micro_usd());
     let unconfirmed = u128::from(exhausted.unconfirmed.micro_usd());
-    let irreducible = unconfirmed.saturating_sub(u128::from(active_micro_usd));
+    let irreducible = unconfirmed.saturating_sub(reducible_micro_usd);
     let asked = u128::from(exhausted.asked.micro_usd());
     settled + irreducible + asked <= effective_cap_micro(exhausted, weighed)
+}
+
+fn log_irreducible_exhaustion(
+    route: Route,
+    exhausted: Exhausted,
+    state: &RouteHoldState,
+    cutoff_id: u64,
+) {
+    let (causal_pending_reserves, causal_pending_micro_usd) = state.causal_pending(cutoff_id);
+    tracing::debug!(
+        ?route,
+        limit = exhausted.limit.name(),
+        admission_day = %exhausted.day.date(),
+        cap_micro_usd = exhausted.cap.micro_usd(),
+        settled_micro_usd = exhausted.settled.micro_usd(),
+        unconfirmed_micro_usd = exhausted.unconfirmed.micro_usd(),
+        asked_micro_usd = exhausted.asked.micro_usd(),
+        active_holds = state.active_count,
+        active_micro_usd = state.active_micro_usd,
+        causal_pending_reserves,
+        causal_pending_micro_usd,
+        "budget refusal judged irreducible"
+    );
 }
 
 pub(crate) struct Hub {
@@ -397,21 +586,22 @@ impl Hub {
         &self.clock
     }
 
-    /// Monotonic release counter captured lock-free BEFORE `engine.reserve`, so a sibling that
-    /// settles (even if it prunes the map entry) while the reserve RPC is in flight is observed.
+    /// Hub-wide monotonic release counter (test/contract inspection).
+    #[cfg(any(all(test, feature = "fakes"), feature = "contract-suite"))]
     pub(crate) fn release_seq(&self) -> u64 {
         self.route_holds.release_seq()
     }
 
-    #[cfg(feature = "contract-suite")]
+    #[cfg(any(all(test, feature = "fakes"), feature = "contract-suite"))]
     pub(crate) fn route_holds_len(&self) -> usize {
         crate::util::lock(&self.route_holds.map).len()
     }
 
-    /// Marks an in-flight `engine.reserve` attempt on `route` before the RPC begins. Promote to an
-    /// [`ActiveHold`] via [`PendingReserve::promote_to_active`] upon `Reserve::Admitted` so there
-    /// is zero gap between Postgres committing `unconfirmed_micro_usd` and `Hub`'s hold tracking.
-    pub(crate) fn begin_pending_reserve(&self, route: Route, held: Usd) -> PendingReserve {
+    /// Marks an in-flight `engine.reserve` attempt on `route` before the RPC begins and snapshots
+    /// this route's current `last_release_seq`. Keeping the returned [`RouteHold`] inside
+    /// `CloseGuard` pins the route state across the RPC so concurrent releases are never lost to
+    /// map pruning and task aborts promote directly into a tracked compensating void.
+    pub(crate) fn begin_pending_reserve(&self, route: Route, held: Usd) -> (RouteHold, u64) {
         self.route_holds
             .begin_pending_reserve(route, held.micro_usd())
     }
@@ -421,138 +611,236 @@ impl Hub {
     pub(crate) fn wake_all_route_waiters(&self) {
         let notifies: Vec<Arc<Notify>> = crate::util::lock(&self.route_holds.map)
             .values()
-            .map(|s| Arc::clone(&s.notify))
+            .map(|s| Arc::clone(&s.active_notify))
             .collect();
         for notify in notifies {
             notify.notify_waiters();
         }
     }
 
-    /// After `Reserve::Exhausted(e)`, decides whether admitted (or in-flight admitting) sibling
-    /// calls on the same `route` could free enough room when they settle. Returns `Exhausted`
-    /// immediately when no active/pending holds on this route can cover the gap (including closed
-    /// `Unknown` holds, overruns, or true exhaustion); otherwise waits for the next
-    /// settle/void/cancel without polling or timers.
+    /// Consumes the caller's own refused pending [`RouteHold`] and decides whether live active
+    /// holds or causally earlier pending reserves (`id <= cutoff_id`) on the same route could free
+    /// enough room to admit this call.
+    ///
+    /// - Never returns `Retry` solely because a sibling pending reserve dropped: pending
+    ///   resolutions wake waiters to re-evaluate in memory without issuing ledger RPCs.
+    /// - Only an actual headroom-freeing close (`last_release_seq > release_before`) produces
+    ///   `WaitOutcome::Retry`.
+    /// - When headroom is exhausted by permanent closed `Unknown` holds (no active holds and no
+    ///   causal pending reserves left), all concurrent waiters terminate immediately with
+    ///   `WaitOutcome::Exhausted` and zero extra RPCs.
     pub(crate) async fn wait_for_room(
         &self,
-        route: Route,
+        mut refused_hold: RouteHold,
         release_before: u64,
         exhausted: Exhausted,
         weighed: Weighed,
         cancel: &CancelCheck,
-        retried_stale: &mut bool,
     ) -> WaitOutcome {
-        let reducible = |state: &RouteHoldState| {
-            state
-                .active_micro_usd
-                .saturating_add(state.pending_reserves_micro_usd)
+        let route = refused_hold.route;
+        let pending_id = match std::mem::replace(&mut refused_hold.phase, HoldPhase::Released) {
+            HoldPhase::Pending { id } => Some(id),
+            HoldPhase::Active { micro_usd } => {
+                tracing::error!(?route, "wait_for_room received an Active hold instead of Pending");
+                refused_hold.release_active(micro_usd, false);
+                None
+            }
+            HoldPhase::Released => None,
         };
-        let (notify, _guard) = {
+
+        enum Init<'a> {
+            Done(WaitOutcome, Option<Arc<Notify>>),
+            Wait {
+                cutoff_id: u64,
+                active_notify: Arc<Notify>,
+                pending_notify: Arc<Notify>,
+                _guard: WaiterGuard<'a>,
+            },
+        }
+
+        let init = {
             let mut map = crate::util::lock(&self.route_holds.map);
+            let cutoff_id = self.route_holds.next_pending_id.load(Ordering::SeqCst);
             match map.get_mut(&route) {
                 Some(state) => {
-                    if state.release_seq > release_before {
-                        return if could_fit_without_unconfirmed(exhausted, weighed) {
+                    if let Some(id) = pending_id {
+                        state.remove_pending(id);
+                    }
+                    let pending_notify = Arc::clone(&state.pending_notify);
+                    let outcome = if state.last_release_seq > release_before {
+                        Some(if could_fit_without_unconfirmed(exhausted, weighed) {
                             WaitOutcome::Retry
                         } else {
+                            log_irreducible_exhaustion(route, exhausted, state, cutoff_id);
                             WaitOutcome::Exhausted
-                        };
-                    }
-                    let revocable = reducible(state);
-                    if could_fit_after_settle(exhausted, weighed, revocable) {
-                        state.waiters += 1;
-                        (
-                            Arc::clone(&state.notify),
-                            WaiterGuard {
-                                holds: &self.route_holds,
-                                route,
-                            },
-                        )
-                    } else if revocable == 0
-                        && exhausted.unconfirmed > Usd::ZERO
-                        && !*retried_stale
-                        && self.release_seq() != release_before
-                        && could_fit_without_unconfirmed(exhausted, weighed)
-                    {
-                        *retried_stale = true;
-                        return WaitOutcome::Retry;
+                        })
                     } else {
-                        return WaitOutcome::Exhausted;
+                        let (_, causal_pending) = state.causal_pending(cutoff_id);
+                        let reducible = state.active_micro_usd + causal_pending;
+                        if could_fit_after_settle(exhausted, weighed, reducible) {
+                            None
+                        } else {
+                            log_irreducible_exhaustion(route, exhausted, state, cutoff_id);
+                            Some(WaitOutcome::Exhausted)
+                        }
+                    };
+                    match outcome {
+                        Some(out) => {
+                            if state.is_idle() {
+                                map.remove(&route);
+                            }
+                            Init::Done(out, Some(pending_notify))
+                        }
+                        None => {
+                            state.waiters += 1;
+                            Init::Wait {
+                                cutoff_id,
+                                active_notify: Arc::clone(&state.active_notify),
+                                pending_notify,
+                                _guard: WaiterGuard {
+                                    holds: &self.route_holds,
+                                    route,
+                                },
+                            }
+                        }
                     }
                 }
                 None => {
-                    // Entry may have been pruned after the last active hold settled during our
-                    // reserve RPC: allow at most one stale retry if any release occurred.
-                    if exhausted.unconfirmed > Usd::ZERO
-                        && !*retried_stale
-                        && self.release_seq() != release_before
+                    tracing::error!(?route, "route hold state missing while retiring pending reserve");
+                    if self.route_holds.release_seq.load(Ordering::SeqCst) > release_before
                         && could_fit_without_unconfirmed(exhausted, weighed)
                     {
-                        *retried_stale = true;
-                        return WaitOutcome::Retry;
+                        Init::Done(WaitOutcome::Retry, None)
+                    } else {
+                        Init::Done(WaitOutcome::Exhausted, None)
                     }
-                    return WaitOutcome::Exhausted;
                 }
             }
         };
 
-        let mut notified = Box::pin(notify.notified());
-        notified.as_mut().enable();
-        match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
-            Ok(true) => return WaitOutcome::Cancelled,
-            Ok(false) => {}
-            Err(p) => return WaitOutcome::CancelPanicked(p),
-        }
-        {
-            let map = crate::util::lock(&self.route_holds.map);
-            match map.get(&route) {
-                Some(state) if state.release_seq > release_before => return WaitOutcome::Retry,
-                Some(state) if could_fit_after_settle(exhausted, weighed, reducible(state)) => {}
-                _ => return WaitOutcome::Retry,
+        let (cutoff_id, active_notify, pending_notify, _guard) = match init {
+            Init::Done(outcome, pending_notify) => {
+                if let Some(notify) = pending_notify {
+                    notify.notify_waiters();
+                }
+                return outcome;
             }
-        }
-        notified.await;
-        match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
-            Ok(true) => WaitOutcome::Cancelled,
-            Ok(false) => WaitOutcome::Retry,
-            Err(p) => WaitOutcome::CancelPanicked(p),
+            Init::Wait {
+                cutoff_id,
+                active_notify,
+                pending_notify,
+                _guard,
+            } => {
+                pending_notify.notify_waiters();
+                (cutoff_id, active_notify, pending_notify, _guard)
+            }
+        };
+
+        loop {
+            let mut active_notified = std::pin::pin!(active_notify.notified());
+            active_notified.as_mut().enable();
+            // Heap-pinned so `drop(pending_notified)` immediately unlinks this task from
+            // `pending_notify` before parking when active holds alone justify waiting.
+            let mut pending_notified = Box::pin(pending_notify.notified());
+            pending_notified.as_mut().enable();
+
+            match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
+                Ok(true) => return WaitOutcome::Cancelled,
+                Ok(false) => {}
+                Err(p) => return WaitOutcome::CancelPanicked(p),
+            }
+
+            let watch_pending = {
+                let map = crate::util::lock(&self.route_holds.map);
+                let Some(state) = map.get(&route) else {
+                    return WaitOutcome::Exhausted;
+                };
+                if state.last_release_seq > release_before {
+                    return if could_fit_without_unconfirmed(exhausted, weighed) {
+                        WaitOutcome::Retry
+                    } else {
+                        log_irreducible_exhaustion(route, exhausted, state, cutoff_id);
+                        WaitOutcome::Exhausted
+                    };
+                }
+                if could_fit_after_settle(exhausted, weighed, state.active_micro_usd) {
+                    false
+                } else {
+                    let (_, causal_pending) = state.causal_pending(cutoff_id);
+                    let reducible = state.active_micro_usd + causal_pending;
+                    if could_fit_after_settle(exhausted, weighed, reducible) {
+                        true
+                    } else {
+                        log_irreducible_exhaustion(route, exhausted, state, cutoff_id);
+                        return WaitOutcome::Exhausted;
+                    }
+                }
+            };
+
+            if watch_pending {
+                match select(active_notified, pending_notified).await {
+                    Either::Left(_) | Either::Right(_) => {}
+                }
+            } else {
+                drop(pending_notified);
+                active_notified.await;
+            }
         }
     }
 
-    /// Hands an item to the outbox, counting it BEFORE the caller releases its in-flight token.
-    /// `Err` gives the item back when the outbox thread is gone.
-    pub(crate) fn submit(
+    /// Hands a reservation close (`Settle` or `Void`) and its required [`RouteHold`] to the outbox,
+    /// counting it BEFORE the caller releases its in-flight token. `Err` returns both the item and
+    /// the hold when the outbox thread is gone.
+    pub(crate) fn submit_close(
+        &self,
+        engine: Arc<dyn Engine>,
+        item: PendingClose,
+        hold: RouteHold,
+    ) -> Result<(), Box<(PendingClose, RouteHold)>> {
+        self.submit_raw(engine, item, Some(hold)).map_err(|err| {
+            let (item, hold) = *err;
+            let Some(hold) = hold else {
+                unreachable!("submit_close always sends Some(hold)");
+            };
+            Box::new((item, hold))
+        })
+    }
+
+    /// Hands a cap `Seal` to the outbox (a seal owns no reservation hold).
+    pub(crate) fn submit_seal(
+        &self,
+        engine: Arc<dyn Engine>,
+        meter: MeterId,
+    ) -> Result<(), PendingClose> {
+        self.submit_raw(engine, PendingClose::Seal { meter }, None)
+            .map_err(|err| err.0)
+    }
+
+    /// Contract-suite hook for submitting synthetic `PendingClose` items directly to the outbox
+    /// without a `Spend::pay` reservation hold (e.g. C41 conflict / unknown-reservation tests).
+    #[cfg(feature = "contract-suite")]
+    pub(crate) fn submit_for_test(
         &self,
         engine: Arc<dyn Engine>,
         item: PendingClose,
     ) -> Result<(), PendingClose> {
-        self.submit_with_hold(engine, item, None)
-            .map_err(|(item, _hold)| item)
+        self.submit_raw(engine, item, None).map_err(|err| err.0)
     }
 
-    /// Like [`submit`](Self::submit), transferring ownership of an [`ActiveHold`] to the outbox
-    /// task so it stays tracked until `retry_close` commits in Postgres (preventing siblings from
-    /// misclassifying async-settling rows as irreducible).
-    pub(crate) fn submit_with_hold(
+    fn submit_raw(
         &self,
         engine: Arc<dyn Engine>,
         item: PendingClose,
-        active_hold: Option<ActiveHold>,
-    ) -> Result<(), (PendingClose, Option<ActiveHold>)> {
+        hold: Option<RouteHold>,
+    ) -> Result<(), Box<(PendingClose, Option<RouteHold>)>> {
         let counter = self.shared.counter(&item);
         counter.fetch_add(1, Ordering::SeqCst);
-        match self.tx.send(Envelope::Close {
-            engine,
-            item,
-            active_hold,
-        }) {
+        match self.tx.send(Envelope::Close { engine, item, hold }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::SendError(env)) => {
                 counter.fetch_sub(1, Ordering::SeqCst);
                 match env {
-                    Envelope::Close {
-                        item, active_hold, ..
-                    } => Err((item, active_hold)),
+                    Envelope::Close { item, hold, .. } => Err(Box::new((item, hold))),
                     #[cfg(feature = "fakes")]
                     Envelope::Kill => unreachable!("only Hub::kill_outbox sends Kill"),
                 }
@@ -578,9 +866,9 @@ impl Hub {
     }
 
     /// The hand-off found the outbox gone: the task re-submits inline, on its own runtime, until
-    /// the ledger answers.
-    pub(crate) async fn close_inline(&self, engine: &dyn Engine, item: PendingClose) {
-        retry_close(engine, item, self.backoff).await;
+    /// the ledger answers (or stops on a terminal bug fault).
+    pub(crate) async fn close_inline(&self, engine: &dyn Engine, item: PendingClose) -> CloseOutcome {
+        retry_close(engine, item, self.backoff).await
     }
 
     pub(crate) async fn flush(&self, within: Duration) -> Result<(), Pending> {
@@ -671,25 +959,22 @@ fn outbox_main(mut rx: mpsc::UnboundedReceiver<Envelope>, shared: Arc<Shared>, b
     rt.block_on(async move {
         let active = Arc::new((AtomicUsize::new(0), Notify::new()));
         while let Some(env) = rx.recv().await {
-            let (engine, item, active_hold) = match env {
-                Envelope::Close {
-                    engine,
-                    item,
-                    active_hold,
-                } => (engine, item, active_hold),
+            let (engine, item, hold) = match env {
+                Envelope::Close { engine, item, hold } => (engine, item, hold),
                 #[cfg(feature = "fakes")]
                 Envelope::Kill => return,
             };
             active.0.fetch_add(1, Ordering::SeqCst);
             let (active, shared) = (active.clone(), shared.clone());
             tokio::spawn(async move {
-                let hold = active_hold;
                 let counter = shared.counter(&item);
-                retry_close(&*engine, item, backoff).await;
-                // Release `ActiveHold` ONLY after Postgres commits settlement/void so waiting
-                // siblings wake with the newly freed headroom, and BEFORE decrementing the flush
+                let outcome = retry_close(&*engine, item, backoff).await;
+                // Complete `RouteHold` ONLY after `retry_close` finishes (bumping `release_seq`
+                // only when headroom may have been freed), and BEFORE decrementing the flush
                 // counter so `flush()` also observes `route_holds` drained.
-                drop(hold);
+                if let Some(hold) = hold {
+                    hold.finish(outcome);
+                }
                 counter.fetch_sub(1, Ordering::SeqCst);
                 shared.notify.notify_waiters();
                 active.0.fetch_sub(1, Ordering::SeqCst);
@@ -713,15 +998,19 @@ fn outbox_main(mut rx: mpsc::UnboundedReceiver<Envelope>, shared: Arc<Shared>, b
 /// is logged at error and stopped on. The row stays counted at its hold (a meter stays open) until
 /// the app's sweep closes it Unknown or seals it Swept (budget-detail (22)). Every other fault is
 /// retried forever at the backoff.
-async fn retry_close(engine: &dyn Engine, item: PendingClose, backoff: Backoff) {
+///
+/// Returns [`CloseOutcome::MayHaveFreed`] only when the ledger committed an outcome that may have
+/// freed headroom; returns [`CloseOutcome::NoHeadroomFreed`] for `Unknown` closes, `Tombstoned` /
+/// `NotYours` voids, seals, and terminal bug exits left for the sweep.
+async fn retry_close(engine: &dyn Engine, item: PendingClose, backoff: Backoff) -> CloseOutcome {
     let mut attempt: u32 = 0;
     match item {
         PendingClose::Settle { ticket, actual } => loop {
             match engine.settle(&ticket, actual).await {
-                Ok(_) => return,
+                Ok(settlement) => return CloseOutcome::of_settle(settlement),
                 Err(e @ (SettleError::Conflict { .. } | SettleError::UnknownReservation(_))) => {
                     tracing::error!(?e, "settle answered with a bug; dropped, never retried");
-                    return;
+                    return CloseOutcome::NoHeadroomFreed;
                 }
                 Err(SettleError::Ledger(fault)) => {
                     if fault.is_bug() {
@@ -729,7 +1018,7 @@ async fn retry_close(engine: &dyn Engine, item: PendingClose, backoff: Backoff) 
                             ?fault,
                             "settle answered with a bug fault; stopped, never retried, the sweep closes the row"
                         );
-                        return;
+                        return CloseOutcome::NoHeadroomFreed;
                     }
                     tokio::time::sleep(backoff.delay(attempt)).await;
                     attempt = attempt.saturating_add(1);
@@ -743,14 +1032,14 @@ async fn retry_close(engine: &dyn Engine, item: PendingClose, backoff: Backoff) 
             proof,
         } => loop {
             match engine.void(id, hold, &route, proof).await {
-                Ok(_) => return,
+                Ok(voided) => return CloseOutcome::of_void(voided),
                 Err(fault) => {
                     if fault.is_bug() {
                         tracing::error!(
                             ?fault,
                             "void answered with a bug fault; stopped, never retried, the sweep closes the row"
                         );
-                        return;
+                        return CloseOutcome::NoHeadroomFreed;
                     }
                     tokio::time::sleep(backoff.delay(attempt)).await;
                     attempt = attempt.saturating_add(1);
@@ -759,19 +1048,169 @@ async fn retry_close(engine: &dyn Engine, item: PendingClose, backoff: Backoff) 
         },
         PendingClose::Seal { meter } => loop {
             match engine.seal(meter).await {
-                Ok(_) => return,
+                Ok(_) => return CloseOutcome::NoHeadroomFreed,
                 Err(fault) => {
                     if fault.is_bug() {
                         tracing::error!(
                             ?fault,
                             "seal answered with a bug fault; stopped, never retried, the sweep seals the meter"
                         );
-                        return;
+                        return CloseOutcome::NoHeadroomFreed;
                     }
                     tokio::time::sleep(backoff.delay(attempt)).await;
                     attempt = attempt.saturating_add(1);
                 }
             }
         },
+    }
+}
+
+#[cfg(all(test, feature = "fakes"))]
+mod tests {
+    use super::*;
+    use crate::ids::{AmbientPayer, Day};
+
+    fn test_route(name: &str) -> Route {
+        Route::Ambient(AmbientPayer::from_test_name(name))
+    }
+
+    fn test_hub() -> Arc<Hub> {
+        let clock = Clock::from_fn(chrono::Utc::now);
+        let backoff = Backoff::from_millis(1, 4);
+        match Hub::start(backoff, Duration::from_millis(50), Usd::ZERO, clock) {
+            Ok(hub) => hub,
+            Err(e) => panic!("failed to start test hub: {e}"),
+        }
+    }
+
+    fn exhausted_unknown(cap: u64, unconfirmed: u64, asked: u64) -> Exhausted {
+        let u = |v| match Usd::from_micro_usd(v) {
+            Ok(x) => x,
+            Err(e) => panic!("valid micro_usd {v}: {e}"),
+        };
+        Exhausted {
+            day: Day::of(chrono::Utc::now()),
+            limit: Limit::Meter,
+            cap: u(cap),
+            settled: Usd::ZERO,
+            unconfirmed: u(unconfirmed),
+            asked: u(asked),
+        }
+    }
+
+    #[test]
+    fn route_holds_u128_never_saturates_large_pending_or_active_sums() {
+        let holds = Arc::new(RouteHolds::default());
+        let route = test_route("u128-overflow");
+        let max_usd = match Usd::from_micro_usd(i64::MAX as u64) {
+            Ok(v) => v,
+            Err(e) => panic!("i64::MAX is a valid Usd: {e}"),
+        };
+
+        // Four i64::MAX holds exceed u64::MAX (4 * (2^63 - 1) > 2^64 - 1).
+        let (h1, _) = holds.begin_pending_reserve(route, max_usd.micro_usd());
+        let (h2, _) = holds.begin_pending_reserve(route, max_usd.micro_usd());
+        let (h3, _) = holds.begin_pending_reserve(route, max_usd.micro_usd());
+        let (h4, _) = holds.begin_pending_reserve(route, max_usd.micro_usd());
+
+        {
+            let map = crate::util::lock(&holds.map);
+            let Some(state) = map.get(&route) else {
+                panic!("route state must exist while pending holds are live");
+            };
+            let cutoff = holds.next_pending_id.load(Ordering::SeqCst);
+            let (cnt, sum) = state.causal_pending(cutoff);
+            assert_eq!(cnt, 4);
+            assert_eq!(sum, 4u128 * u128::from(i64::MAX as u64));
+        }
+
+        let a1 = h1.promote_to_active(max_usd);
+        let a2 = h2.promote_to_active(max_usd);
+        let a3 = h3.promote_to_active(max_usd);
+        let a4 = h4.promote_to_active(max_usd);
+        {
+            let map = crate::util::lock(&holds.map);
+            let Some(state) = map.get(&route) else {
+                panic!("route state must exist while active holds are live");
+            };
+            assert_eq!(state.active_count, 4);
+            assert_eq!(state.active_micro_usd, 4u128 * u128::from(i64::MAX as u64));
+        }
+
+        a1.finish(CloseOutcome::MayHaveFreed);
+        a2.finish(CloseOutcome::MayHaveFreed);
+        a3.finish(CloseOutcome::NoHeadroomFreed);
+        a4.finish(CloseOutcome::MayHaveFreed);
+        assert!(crate::util::lock(&holds.map).is_empty());
+        assert_eq!(holds.release_seq(), 3, "only MayHaveFreed bumps release_seq");
+    }
+
+    #[test]
+    fn route_hold_state_prune_and_recreate_is_monotone_no_aba() {
+        let holds = Arc::new(RouteHolds::default());
+        let route = test_route("aba-monotone");
+        let usd_100 = match Usd::from_micro_usd(100) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+
+        let (p1, seq_before_1) = holds.begin_pending_reserve(route, 100);
+        assert_eq!(seq_before_1, 0);
+        let a1 = p1.promote_to_active(usd_100);
+        a1.finish(CloseOutcome::MayHaveFreed);
+        // Entry was pruned when idle.
+        assert!(crate::util::lock(&holds.map).is_empty());
+        assert_eq!(holds.release_seq(), 1);
+
+        // Recreate entry for the same route: last_release_seq MUST start at 1 (never 0).
+        let (p2, seq_before_2) = holds.begin_pending_reserve(route, 100);
+        assert_eq!(seq_before_2, 1, "recreated RouteHoldState must never reset last_release_seq to 0");
+        drop(p2);
+        assert!(crate::util::lock(&holds.map).is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiter_ignores_non_causal_later_pending_and_exits_exhausted() {
+        let hub = test_hub();
+        let route = test_route("causal-cutoff");
+        let usd_100 = match Usd::from_micro_usd(100) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+
+        // Earlier pending reserve (id=1) and our own reserve (id=2).
+        let (earlier, _) = hub.begin_pending_reserve(route, usd_100);
+        let (ours, release_before) = hub.begin_pending_reserve(route, usd_100);
+
+        let hub2 = hub.clone();
+        let waiter = tokio::spawn(async move {
+            hub2.wait_for_room(
+                ours,
+                release_before,
+                exhausted_unknown(100, 100, 100),
+                Weighed::AtTheLimit,
+                &CancelCheck::never(),
+            )
+            .await
+        });
+
+        // Give waiter a moment to park on `earlier` (id=1 <= cutoff=2).
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // A NEW pending reserve arrives AFTER waiter captured cutoff=2 (id=3 > 2).
+        let (_later_non_causal, _) = hub.begin_pending_reserve(route, usd_100);
+
+        // Now `earlier` (id=1) fails and drops: waiter MUST exit with Exhausted immediately
+        // even though `_later_non_causal` (id=3) is still pending!
+        drop(earlier);
+
+        let outcome = match tokio::time::timeout(Duration::from_secs(2), waiter).await {
+            Ok(Ok(out)) => out,
+            other => panic!("waiter hung on non-causal pending reserve: {other:?}"),
+        };
+        assert!(
+            matches!(outcome, WaitOutcome::Exhausted),
+            "expected WaitOutcome::Exhausted when causal pending resolved"
+        );
     }
 }

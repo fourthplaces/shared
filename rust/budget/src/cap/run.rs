@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use super::{Capped, Spent};
 use crate::authority::Authority;
 use crate::config::CancelCheck;
-use crate::engine::{Engine, PendingClose, Route, SealedRead};
+use crate::engine::{Engine, Route, SealedRead};
 use crate::errors::{AllowanceError, CapError, Exhausted, LedgerFault, NestError, WorkError};
 use crate::hub::{CapCount, Hub};
 use crate::ids::{AllowanceId, AllowanceKey, MeterId, Payer, WorkKey};
@@ -386,10 +386,7 @@ where
         // Sealed, and nothing to retry: the figure itself is what cannot be said.
         Ok(SealedRead::Unsayable(fault)) => Spent::Unread { fault },
         Err(fault) => {
-            if hub
-                .submit(engine.clone(), PendingClose::Seal { meter })
-                .is_err()
-            {
+            if hub.submit_seal(engine.clone(), meter).is_err() {
                 tracing::error!(
                     meter = %meter.uuid(),
                     "outbox is gone: the cap stays open for the sweep"

@@ -175,13 +175,13 @@ pub(super) async fn c41(fx: &Fixture) {
         ticket: r.ticket.clone(),
         actual: stated(41),
     };
-    assert!(fx.hub.submit(fx.engine(), conflicting).is_ok());
+    assert!(fx.hub.submit_for_test(fx.engine(), conflicting).is_ok());
     let ghost = crate::engine::Ticket {
         paid_ref: crate::ids::PaidRef::new(new_key()),
     };
     assert!(fx
         .hub
-        .submit(
+        .submit_for_test(
             fx.engine(),
             PendingClose::Settle {
                 ticket: ghost,

@@ -26,7 +26,7 @@ use crate::engine::{
 use crate::errors::{
     corrupt, Exhausted, LedgerFault, Limit, Misuse, PayError, StartFailed, Stopped, Table,
 };
-use crate::hub::{ActiveHold, CapCount, Hub, InFlight, WaitOutcome};
+use crate::hub::{CapCount, CloseOutcome, Hub, InFlight, RouteHold, WaitOutcome};
 use crate::ids::{PaidRef, ReservationId};
 use crate::reads::Charge;
 use crate::span::Span;
@@ -289,18 +289,30 @@ impl Drop for Lent {
 }
 
 enum Phase {
-    /// Nothing is known to have been sent: a drop voids (the void finds the row, or tombstones).
-    NotDispatched,
-    /// The closure may have sent: a drop settles whatever `Actual` is stored.
+    /// Between reserve attempts (before the first reserve or while waiting in `wait_for_room`
+    /// after a definitive `Reserve::Exhausted` refusal): no row has been written yet.
+    Idle,
+    /// `engine.reserve` is in flight: Postgres may commit before this task observes the reply.
+    /// Owns the pending [`RouteHold`] so an abort mid-reserve atomically promotes it into a
+    /// tracked active hold for the compensating `PendingClose::Void`.
+    Reserving(RouteHold),
+    /// Admitted (or `ReserveError::Ledger` requiring a compensating void), before dispatch.
+    /// A drop voids and transfers the [`RouteHold`] to the outbox.
+    Reserved(RouteHold),
+    /// The closure may have sent: a drop settles whatever `Actual` is stored and transfers the
+    /// [`RouteHold`] to the outbox.
     InFlight {
         ticket: Ticket,
         actual: Actual,
+        hold: RouteHold,
     },
+    /// Finished (or definitively refused / replayed / sealed / misused): nothing left to close.
     Done,
 }
 
-/// Owns the close of one call. Its `Drop` is the only thing that runs when the task is aborted
-/// (runtime shutdown): it cannot await, so it hands the close to the outbox.
+/// Owns the close of one call and its [`RouteHold`]. Its `Drop` is the only thing that runs when
+/// the task is aborted (runtime shutdown): it cannot await, so it hands both the close and the
+/// hold to the outbox.
 struct CloseGuard {
     engine: Arc<dyn Engine>,
     hub: Arc<Hub>,
@@ -312,9 +324,6 @@ struct CloseGuard {
     /// Set by the caller the instant it took the outcome: an abort between "taken" and "settled"
     /// must still settle Received.
     taken: Option<Arc<AtomicBool>>,
-    /// Released after `settle`/`void` finishes (or hands off to the outbox) so waiting siblings
-    /// wake with the newly freed headroom.
-    active_hold: Option<ActiveHold>,
     // Dropped after `Drop::drop` has counted the hand-off in the outbox.
     _inflight: InFlight,
 }
@@ -322,7 +331,6 @@ struct CloseGuard {
 impl CloseGuard {
     fn done(&mut self) {
         self.phase = Phase::Done;
-        self.active_hold.take();
     }
 
     fn void_item(&self) -> PendingClose {
@@ -334,45 +342,133 @@ impl CloseGuard {
         }
     }
 
-    /// Voids this call's own reservation; a failed void goes to the outbox. Returns after one
-    /// attempt: the caller's answer never waits for a down ledger twice.
+    fn take_reserving(&mut self) -> Option<RouteHold> {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Reserving(hold) => Some(hold),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+
+    /// Voids this call's own reservation; a failed void goes to the outbox. Keeps `Phase::Reserved`
+    /// across the await so a task abort mid-void still hands the hold to the outbox. Returns after
+    /// one attempt: the caller's answer never waits for a down ledger twice.
     async fn void_now(&mut self) {
         let r = self
             .engine
             .void(self.id, self.hold, &self.route, self.proof)
             .await;
-        if r.is_err() {
-            self.hand_off(self.void_item()).await;
+        match r {
+            Ok(voided) => {
+                if let Phase::Reserved(hold) = std::mem::replace(&mut self.phase, Phase::Done) {
+                    hold.finish(CloseOutcome::of_void(voided));
+                }
+            }
+            Err(_) => {
+                let item = self.void_item();
+                let Phase::Reserved(hold) = std::mem::replace(&mut self.phase, Phase::Done) else {
+                    return;
+                };
+                if let Err(returned) = self.hub.submit_close(self.engine.clone(), item, hold) {
+                    let (item, hold) = *returned;
+                    // Outbox is gone: keep `Reserved(hold)` across inline retry so an abort still
+                    // orphans cleanly.
+                    self.phase = Phase::Reserved(hold);
+                    let outcome = self.hub.close_inline(&*self.engine, item).await;
+                    if let Phase::Reserved(hold) = std::mem::replace(&mut self.phase, Phase::Done) {
+                        hold.finish(outcome);
+                    }
+                }
+            }
         }
-        self.done();
     }
 
-    async fn hand_off(&mut self, item: PendingClose) {
-        let hold = self.active_hold.take();
-        if let Err((item, hold)) = self.hub.submit_with_hold(self.engine.clone(), item, hold) {
-            self.hub.close_inline(&*self.engine, item).await;
-            drop(hold);
+    /// Settles this call's `InFlight` reservation; any ledger fault goes to the outbox. Keeps
+    /// `Phase::InFlight` across the await so a task abort mid-settle still hands the hold and
+    /// latest `Actual` to the outbox.
+    async fn settle_now(&mut self) {
+        let (ticket, actual) = match &self.phase {
+            Phase::InFlight { ticket, actual, .. } => (ticket.clone(), *actual),
+            _ => return,
+        };
+        match self.engine.settle(&ticket, actual).await {
+            Ok(settlement) => {
+                if let Phase::InFlight { hold, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Done)
+                {
+                    hold.finish(CloseOutcome::of_settle(settlement));
+                }
+            }
+            Err(e @ (SettleError::Conflict { .. } | SettleError::UnknownReservation(_))) => {
+                tracing::error!(?e, "settle answered with a bug; dropped, never retried");
+                if let Phase::InFlight { hold, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Done)
+                {
+                    hold.finish(CloseOutcome::NoHeadroomFreed);
+                }
+            }
+            Err(SettleError::Ledger(_)) => {
+                let Phase::InFlight {
+                    ticket,
+                    actual,
+                    hold,
+                } = std::mem::replace(&mut self.phase, Phase::Done)
+                else {
+                    return;
+                };
+                let item = PendingClose::Settle {
+                    ticket: ticket.clone(),
+                    actual,
+                };
+                if let Err(returned) = self.hub.submit_close(self.engine.clone(), item, hold) {
+                    let (item, hold) = *returned;
+                    // Outbox is gone: restore `InFlight` across inline retry so an abort still
+                    // orphans cleanly.
+                    self.phase = Phase::InFlight {
+                        ticket,
+                        actual,
+                        hold,
+                    };
+                    let outcome = self.hub.close_inline(&*self.engine, item).await;
+                    if let Phase::InFlight { hold, .. } =
+                        std::mem::replace(&mut self.phase, Phase::Done)
+                    {
+                        hold.finish(outcome);
+                    }
+                }
+            }
         }
     }
 }
 
 impl Drop for CloseGuard {
     fn drop(&mut self) {
-        let item = match std::mem::replace(&mut self.phase, Phase::Done) {
-            Phase::NotDispatched => self.void_item(),
-            Phase::InFlight { ticket, mut actual } => {
+        let (item, hold) = match std::mem::replace(&mut self.phase, Phase::Done) {
+            Phase::Idle | Phase::Done => return,
+            Phase::Reserving(pending) => {
+                let active = pending.promote_to_active(self.hold.amount());
+                (self.void_item(), active)
+            }
+            Phase::Reserved(hold) => (self.void_item(), hold),
+            Phase::InFlight {
+                ticket,
+                mut actual,
+                hold,
+            } => {
                 if let (Actual::Stated { delivery, .. }, Some(taken)) = (&mut actual, &self.taken) {
                     if taken.load(Ordering::SeqCst) {
                         *delivery = Delivery::Received;
                     }
                 }
-                PendingClose::Settle { ticket, actual }
+                (PendingClose::Settle { ticket, actual }, hold)
             }
-            Phase::Done => return,
         };
-        let hold = self.active_hold.take();
-        if let Err((item, _hold)) = self.hub.submit_with_hold(self.engine.clone(), item, hold) {
+        if let Err(returned) = self.hub.submit_close(self.engine.clone(), item, hold) {
+            let (item, hold) = *returned;
             self.hub.orphan(&item);
+            hold.finish(CloseOutcome::NoHeadroomFreed);
             tracing::error!(id = %self.id.uuid(), "outbox is gone: the row stays open for the sweep");
         }
     }
@@ -427,9 +523,8 @@ where
         id,
         hold,
         proof: NotSent::by_attempt(&attempt),
-        phase: Phase::NotDispatched,
+        phase: Phase::Idle,
         taken: None,
-        active_hold: None,
         _inflight: inflight,
     };
     let reply = |outcome: Outcome<T, E>, tx: oneshot::Sender<Delivered<T, E>>| {
@@ -438,24 +533,25 @@ where
         sent_or_gone(tx.send(Delivered { outcome, ack }));
     };
 
-    // Step 1: reserve. If refused solely because admitted (or concurrently admitting) sibling
+    // Step 1: reserve. If refused solely because admitted (or causally earlier reserving) sibling
     // calls on this same route are temporarily holding the headroom, wait for a sibling
     // settle/void and re-try admission.
     let t0 = guard.hub.clock().now();
-    let mut retried_stale = false;
     let admitted = loop {
-        let release_before = guard.hub.release_seq();
-        let pending_reserve = guard.hub.begin_pending_reserve(route, hold.amount());
+        let (pending_hold, release_before) = guard.hub.begin_pending_reserve(route, hold.amount());
+        guard.phase = Phase::Reserving(pending_hold);
         let reserved = engine
             .reserve(id, hold, &route, &attempt, weighed, authority.as_ref())
             .await;
         match reserved {
             Ok(Reserve::Admitted(a)) => {
-                guard.active_hold = Some(pending_reserve.promote_to_active(a.held));
+                let Some(pending) = guard.take_reserving() else {
+                    unreachable!("Phase::Reserving was set immediately before engine.reserve");
+                };
+                guard.phase = Phase::Reserved(pending.promote_to_active(a.held));
                 break a;
             }
             Ok(Reserve::Replayed(rep)) => {
-                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
@@ -473,12 +569,15 @@ where
                 return reply(outcome, tx);
             }
             Ok(Reserve::Exhausted(e)) => {
-                // Drop our own rejected pending reserve BEFORE checking siblings so we never
-                // count our own refused request as reducible headroom.
-                drop(pending_reserve);
+                // `take_reserving` transitions `guard.phase` to `Phase::Idle` (no row was written)
+                // and hands our pending hold to `wait_for_room` by value so it is always retired
+                // before sibling holds are evaluated.
+                let Some(pending) = guard.take_reserving() else {
+                    unreachable!("Phase::Reserving was set immediately before engine.reserve");
+                };
                 match guard
                     .hub
-                    .wait_for_room(route, release_before, e, weighed, &cancel, &mut retried_stale)
+                    .wait_for_room(pending, release_before, e, weighed, &cancel)
                     .await
                 {
                     WaitOutcome::Retry => continue,
@@ -510,21 +609,18 @@ where
                 }
             }
             Ok(Reserve::Sealed(reason)) => {
-                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
                 return reply(Outcome::Stopped(Stopped::Sealed { reason }), tx);
             }
             Ok(Reserve::NoAuthority(failed)) => {
-                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
                 return reply(Outcome::Stopped(Stopped::Authority(failed)), tx);
             }
             Err(ReserveError::Misuse(m)) => {
-                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
@@ -533,7 +629,11 @@ where
             Err(ReserveError::Ledger(fault)) => {
                 // Promote to active BEFORE voiding so if our lost reply committed a row and
                 // void hands off to the outbox, siblings still see it as reducible until voided.
-                guard.active_hold = Some(pending_reserve.promote_to_active(hold.amount()));
+                // If no row committed, `Voided::Tombstoned` retires the hold without bumping
+                // `release_seq`.
+                if let Some(pending) = guard.take_reserving() {
+                    guard.phase = Phase::Reserved(pending.promote_to_active(hold.amount()));
+                }
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 // Its own lost reply may have committed a row: void exactly what this attempt wrote.
@@ -568,9 +668,14 @@ where
     }
 
     // Step 3: the guard is InFlight BEFORE the closure runs (its synchronous prefix may send).
+    let active_hold = match std::mem::replace(&mut guard.phase, Phase::Done) {
+        Phase::Reserved(hold) => hold,
+        _ => unreachable!("Phase::Reserved was set on Reserve::Admitted"),
+    };
     guard.phase = Phase::InFlight {
         ticket: ticket.clone(),
         actual: Actual::Unknown { ended: Ended::Lost },
+        hold: active_hold,
     };
     let fut = match catch_unwind(AssertUnwindSafe(call)) {
         Ok(f) => f,
@@ -643,21 +748,7 @@ where
     if let Phase::InFlight { actual, .. } = &mut guard.phase {
         *actual = final_actual;
     }
-    match engine.settle(&ticket, final_actual).await {
-        Ok(_) => {}
-        Err(e @ (SettleError::Conflict { .. } | SettleError::UnknownReservation(_))) => {
-            tracing::error!(?e, "settle answered with a bug; dropped, never retried");
-        }
-        Err(SettleError::Ledger(_)) => {
-            guard
-                .hand_off(PendingClose::Settle {
-                    ticket: ticket.clone(),
-                    actual: final_actual,
-                })
-                .await;
-        }
-    }
-    guard.done();
+    guard.settle_now().await;
     let settle_lag_ms = (guard.hub.clock().now() - settle_started).num_milliseconds();
     tracing::Span::current().record("settle_lag_ms", settle_lag_ms);
 }
@@ -670,21 +761,19 @@ async fn panicked<T, E>(
     tx: oneshot::Sender<Delivered<T, E>>,
     p: Box<dyn Any + Send>,
 ) {
-    let (ticket, actual) = match std::mem::replace(&mut guard.phase, Phase::Done) {
-        Phase::InFlight { ticket, actual } => (ticket, actual),
+    // Keep `Phase::InFlight` (and its `RouteHold`) intact across the settle await so a task abort
+    // mid-settle still hands off both the settlement and the hold to the outbox.
+    match &mut guard.phase {
+        Phase::InFlight { actual, .. } => {
+            // A panic in `cost()` after the call completed leaves the slot Unknown{Lost}; a panic
+            // before completion never wrote it.
+            if matches!(actual, Actual::Unknown { .. }) {
+                *actual = Actual::Unknown { ended: Ended::Lost };
+            }
+        }
         _ => return,
-    };
-    // A panic in `cost()` after the call completed leaves the slot Unknown{Lost}; a panic before
-    // completion never wrote it.
-    let actual = match actual {
-        Actual::Unknown { .. } => Actual::Unknown { ended: Ended::Lost },
-        stated => stated,
-    };
-    if let Err(SettleError::Ledger(_)) = guard.engine.settle(&ticket, actual).await {
-        guard
-            .hand_off(PendingClose::Settle { ticket, actual })
-            .await;
     }
+    guard.settle_now().await;
     let (ack, _rx) = Ack::pair();
     if tx
         .send(Delivered {

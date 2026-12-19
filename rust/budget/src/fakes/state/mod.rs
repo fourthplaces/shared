@@ -398,16 +398,23 @@ impl State {
             .ok_or_else(|| corrupt(Table::Allowance))
     }
 
-    /// `true` when the meter's allowance is a soft allocation and its settled spend (excluding
-    /// temporary unconfirmed holds) has reached the opening amount. A missing meter or allowance
-    /// is a fault.
+    /// `true` when the meter's allowance is a soft allocation and its committed spend (settled
+    /// charges plus permanent closed `Unknown` holds per Rule U, excluding transient open holds
+    /// with `charge IS NULL`) has reached the opening amount. A missing meter or allowance is a
+    /// fault.
     pub(crate) fn should_wind_down(&self, meter: MeterId) -> Result<bool, LedgerFault> {
         let m = self.meter(meter)?;
         let al = self.allowance_row(m.allowance)?;
         if !al.is_soft {
             return Ok(false);
         }
-        Ok(al.spent - al.unconfirmed >= al.cap())
+        let open_holds: Count = self
+            .rows
+            .values()
+            .filter(|r| r.allowance == Some(m.allowance) && r.charge.is_none())
+            .map(|r| Count::from(r.held.col()))
+            .sum();
+        Ok(al.spent - open_holds >= al.cap())
     }
 
     /// The meters from the root down to `leaf` (depth ascending): the lock order of a reserve.

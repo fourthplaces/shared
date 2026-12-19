@@ -112,6 +112,19 @@ impl ScriptState {
         self.release(op);
     }
 
+    /// How many queued fault scripts have not yet been consumed (contract-suite proof that
+    /// injected faults actually fired).
+    #[cfg(feature = "contract-suite")]
+    pub(crate) fn remaining_scripts(&self) -> usize {
+        lock(&self.scripts).len()
+    }
+
+    /// How many calls of `op` the scripted engine has observed so far.
+    #[cfg(feature = "contract-suite")]
+    pub(crate) fn op_count(&self, op: Op) -> usize {
+        lock(&self.calls).iter().filter(|c| c.op == op).count()
+    }
+
     pub(crate) fn release(&self, op: Op) {
         let mut stalls = lock(&self.stalls);
         stalls.retain(|(o, sem)| {
