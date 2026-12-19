@@ -183,6 +183,12 @@ impl Spend {
     where
         Fut: Future<Output = R> + Send,
     {
+        // Wait if an earlier call on this cap or an ancestor cap is still landing an inline
+        // overrun settle so `with_room` never starts a `PastTheLimitBy` job on an overrun cap.
+        let _ = self
+            .hub()
+            .wait_for_overrun_settle(self.route(), self.caps(), &CancelCheck::never())
+            .await;
         match self.engine().room_for(hold, &self.route()).await {
             Ok(Fit::Room) => {
                 let live = Arc::new(AtomicBool::new(true));
@@ -227,6 +233,7 @@ impl Spend {
             day_refusal: self.day_refusal.clone(),
             engine: inner.engine.clone(),
             route: inner.route,
+            caps: inner.caps.clone(),
             cancel: inner.cancel.clone(),
             hub: inner.hub.clone(),
             id,
@@ -268,6 +275,7 @@ struct TaskCtx<T, E> {
     day_refusal: Arc<std::sync::Mutex<Option<Exhausted>>>,
     engine: Arc<dyn Engine>,
     route: Route,
+    caps: Vec<Arc<CapCount>>,
     cancel: CancelCheck,
     hub: Arc<Hub>,
     id: ReservationId,
@@ -511,6 +519,7 @@ where
         day_refusal,
         engine,
         route,
+        caps,
         cancel,
         hub,
         id,
@@ -546,7 +555,7 @@ where
     let t0 = guard.hub.clock().now();
     let admitted = loop {
         if matches!(route, Route::Cap(_)) && weighed == Weighed::AtTheLimit {
-            match guard.hub.wait_for_overrun_settle(route, &cancel).await {
+            match guard.hub.wait_for_overrun_settle(route, &caps, &cancel).await {
                 OverrunWait::Ready => {}
                 OverrunWait::Cancelled => {
                     let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();

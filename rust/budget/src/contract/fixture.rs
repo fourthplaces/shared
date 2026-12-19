@@ -340,7 +340,7 @@ impl Fixture {
             Route::Cap(meter),
             CancelCheck::never(),
             self.hub.clone(),
-            vec![Arc::new(CapCount::default())],
+            vec![Arc::new(CapCount::for_meter(meter))],
             Admit::Plain,
         )
     }

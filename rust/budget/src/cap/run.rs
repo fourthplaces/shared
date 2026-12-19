@@ -166,6 +166,14 @@ impl Work {
         use crate::engine::{Attempt, Reserve, ReserveError, Ticket, Weighed};
         use crate::reads::Charge;
         let hold = crate::Hold::purchase(ceiling);
+        let _ = self
+            .hub
+            .wait_for_overrun_settle(
+                Route::Cap(self.meter),
+                &self.counts,
+                &CancelCheck::never(),
+            )
+            .await;
         let outcome = self.engine.reserve(id, hold, &Route::Cap(self.meter), &Attempt::new(), Weighed::AtTheLimit, Some(&self.authority)).await.map_err(|error| match error {
             ReserveError::Misuse(reason) => PurchaseError::Misuse(reason),
             ReserveError::Ledger(fault) => PurchaseError::Ledger(fault),
@@ -188,7 +196,7 @@ impl Work {
         authority: Authority,
         mut counts: Vec<Arc<CapCount>>,
     ) -> Work {
-        let own = Arc::new(CapCount::default());
+        let own = Arc::new(CapCount::for_meter(meter));
         counts.push(own.clone());
         Work {
             engine,
@@ -349,7 +357,7 @@ async fn run_capped<R, Fut>(
 where
     Fut: Future<Output = R> + Send,
 {
-    let count = Arc::new(CapCount::default());
+    let count = Arc::new(CapCount::for_meter(meter));
     let mut counts = from.above;
     counts.push(count.clone());
     let own = Arc::new(AtomicBool::new(false));

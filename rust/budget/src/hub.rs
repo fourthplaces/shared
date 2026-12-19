@@ -64,14 +64,26 @@ impl Shared {
 }
 
 /// The calls one cap (its Spends, nested ones included) has begun and not yet answered or handed
-/// over: what the cap's end waits on before it seals.
-#[derive(Default)]
+/// over: what the cap's end waits on before it seals, plus the cap's `MeterId` so child caps know
+/// their full ancestor meter chain for overrun-settle synchronization.
 pub(crate) struct CapCount {
+    meter: MeterId,
     n: AtomicU64,
     notify: Notify,
 }
 
 impl CapCount {
+    pub(crate) fn for_meter(meter: MeterId) -> Self {
+        Self {
+            meter,
+            n: AtomicU64::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn meter(&self) -> MeterId {
+        self.meter
+    }
     /// Waits until zero, or `within` elapses (not an error). Returns the count left.
     pub(crate) async fn quiesce(&self, within: Duration) -> u64 {
         let zero = async {
@@ -694,57 +706,78 @@ impl Hub {
         crate::util::lock(&self.route_holds.map).len()
     }
 
-    /// If an earlier call on this cap already completed with a stated cost above its hold and its
-    /// initial inline `engine.settle` is still in flight, waits for that settle attempt to finish
-    /// before this `AtTheLimit` call asks the ledger to reserve. Prevents sequential `pay()` loops
-    /// from racing ahead of async Step 5 settlement and spending past an overrun cap.
+    /// If an earlier call on this cap or any ancestor cap in `caps` already completed with a
+    /// stated cost above its hold and its initial inline `engine.settle` is still in flight, waits
+    /// for those settle attempts to finish before this `AtTheLimit` call asks the ledger to
+    /// reserve or check room. Prevents sequential `pay()`, nested `with_cap()`, `with_room()`, and
+    /// `reserve_purchase()` calls from racing ahead of async Step 5 settlement and spending past
+    /// an overrun cap.
     pub(crate) async fn wait_for_overrun_settle(
         &self,
         route: Route,
+        caps: &[Arc<CapCount>],
         cancel: &CancelCheck,
     ) -> OverrunWait {
         if !matches!(route, Route::Cap(_)) {
             return OverrunWait::Ready;
         }
-        let (active_notify, _guard) = {
-            let mut map = crate::util::lock(&self.route_holds.map);
-            let Some(state) = map.get_mut(&route) else {
+        loop {
+            let found = {
+                let mut map = crate::util::lock(&self.route_holds.map);
+                let mut target: Option<(Route, Arc<Notify>)> = None;
+                for cap in caps {
+                    let cap_route = Route::Cap(cap.meter());
+                    if let Some(state) = map.get_mut(&cap_route) {
+                        if state.overrun_settling > 0 {
+                            state.waiters += 1;
+                            target = Some((cap_route, Arc::clone(&state.active_notify)));
+                            break;
+                        }
+                    }
+                }
+                if target.is_none() {
+                    if let Some(state) = map.get_mut(&route) {
+                        if state.overrun_settling > 0 {
+                            state.waiters += 1;
+                            target = Some((route, Arc::clone(&state.active_notify)));
+                        }
+                    }
+                }
+                target
+            };
+            let Some((wait_route, active_notify)) = found else {
                 return OverrunWait::Ready;
             };
-            if state.overrun_settling == 0 {
-                return OverrunWait::Ready;
-            }
-            state.waiters += 1;
-            (
-                Arc::clone(&state.active_notify),
-                WaiterGuard {
-                    holds: &self.route_holds,
-                    route,
-                },
-            )
-        };
+            let _guard = WaiterGuard {
+                holds: &self.route_holds,
+                route: wait_route,
+            };
 
-        loop {
-            let mut active_notified = std::pin::pin!(active_notify.notified());
-            active_notified.as_mut().enable();
+            loop {
+                let mut active_notified = std::pin::pin!(active_notify.notified());
+                active_notified.as_mut().enable();
 
-            match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
-                Ok(true) => return OverrunWait::Cancelled,
-                Ok(false) => {}
-                Err(p) => return OverrunWait::CancelPanicked(p),
-            }
+                match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
+                    Ok(true) => return OverrunWait::Cancelled,
+                    Ok(false) => {}
+                    Err(p) => return OverrunWait::CancelPanicked(p),
+                }
 
-            {
-                let map = crate::util::lock(&self.route_holds.map);
-                let still_settling = map
-                    .get(&route)
-                    .is_some_and(|state| state.overrun_settling > 0);
-                if !still_settling {
-                    return OverrunWait::Ready;
+                {
+                    let map = crate::util::lock(&self.route_holds.map);
+                    let still_settling = map
+                        .get(&wait_route)
+                        .is_some_and(|state| state.overrun_settling > 0);
+                    if !still_settling {
+                        break;
+                    }
+                }
+
+                let cancel_wait = std::pin::pin!(cancel.wait_cancelled());
+                match select(active_notified, cancel_wait).await {
+                    Either::Left(_) | Either::Right(_) => {}
                 }
             }
-
-            active_notified.await;
         }
     }
 
@@ -931,13 +964,17 @@ impl Hub {
                 }
             };
 
+            let cancel_wait = std::pin::pin!(cancel.wait_cancelled());
             if watch_pending {
-                match select(active_notified, pending_notified).await {
+                let hold_or_pending = std::pin::pin!(select(active_notified, pending_notified));
+                match select(hold_or_pending, cancel_wait).await {
                     Either::Left(_) | Either::Right(_) => {}
                 }
             } else {
                 drop(pending_notified);
-                active_notified.await;
+                match select(active_notified, cancel_wait).await {
+                    Either::Left(_) | Either::Right(_) => {}
+                }
             }
         }
     }
@@ -1371,7 +1408,15 @@ mod tests {
     #[tokio::test]
     async fn overrun_settling_waits_for_finish_or_clear_and_cleans_up_on_drop() {
         let hub = test_hub();
-        let route = Route::Cap(MeterId::mint());
+        let parent_meter = MeterId::mint();
+        let child_meter = MeterId::mint();
+        let route = Route::Cap(parent_meter);
+        let child_route = Route::Cap(child_meter);
+        let parent_caps = vec![Arc::new(CapCount::for_meter(parent_meter))];
+        let child_caps = vec![
+            Arc::new(CapCount::for_meter(parent_meter)),
+            Arc::new(CapCount::for_meter(child_meter)),
+        ];
         let usd_100 = match Usd::from_micro_usd(100) {
             Ok(v) => v,
             Err(e) => panic!("{e}"),
@@ -1379,26 +1424,41 @@ mod tests {
 
         // Fast path: returns Ready immediately when no overrun settle is in flight (and for ambient).
         assert!(matches!(
-            hub.wait_for_overrun_settle(route, &CancelCheck::never()).await,
+            hub.wait_for_overrun_settle(route, &parent_caps, &CancelCheck::never()).await,
             OverrunWait::Ready
         ));
         assert!(matches!(
-            hub.wait_for_overrun_settle(test_route("ambient-overrun"), &CancelCheck::never()).await,
+            hub.wait_for_overrun_settle(test_route("ambient-overrun"), &[], &CancelCheck::never()).await,
             OverrunWait::Ready
         ));
 
-        // 1. Waiter blocks while overrun_settling is active and wakes on finish().
+        // 1. Waiter on BOTH parent cap and nested child cap blocks while parent overrun_settling
+        //    is active, and both wake on parent finish().
         let (p1, _) = hub.begin_pending_reserve(route, usd_100);
         let mut a1 = p1.promote_to_active(usd_100);
         a1.mark_overrun_settling();
 
         let hub_w1 = hub.clone();
+        let parent_caps_w1 = parent_caps.clone();
         let mut w1 = tokio::spawn(async move {
-            hub_w1.wait_for_overrun_settle(route, &CancelCheck::never()).await
+            hub_w1
+                .wait_for_overrun_settle(route, &parent_caps_w1, &CancelCheck::never())
+                .await
+        });
+        let hub_child = hub.clone();
+        let child_caps_w = child_caps.clone();
+        let mut w_child = tokio::spawn(async move {
+            hub_child
+                .wait_for_overrun_settle(child_route, &child_caps_w, &CancelCheck::never())
+                .await
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(25), &mut w1).await.is_err(),
-            "waiter must park while inline overrun settle is in flight"
+            "parent waiter must park while inline overrun settle is in flight"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut w_child).await.is_err(),
+            "child cap waiter must park while ancestor overrun settle is in flight"
         );
         a1.finish(CloseOutcome::MayHaveFreed);
         let res1 = match tokio::time::timeout(Duration::from_secs(2), w1).await {
@@ -1406,6 +1466,11 @@ mod tests {
             other => panic!("waiter must wake on finish: {other:?}"),
         };
         assert!(matches!(res1, OverrunWait::Ready));
+        let res_child = match tokio::time::timeout(Duration::from_secs(2), w_child).await {
+            Ok(Ok(out)) => out,
+            other => panic!("child cap waiter must wake on ancestor finish: {other:?}"),
+        };
+        assert!(matches!(res_child, OverrunWait::Ready));
         assert!(crate::util::lock(&hub.route_holds.map).is_empty());
 
         // 2. clear_overrun_settling() (used on ledger-down outbox handoff) wakes waiter while
@@ -1414,8 +1479,11 @@ mod tests {
         let mut a2 = p2.promote_to_active(usd_100);
         a2.mark_overrun_settling();
         let hub_w2 = hub.clone();
+        let parent_caps_w2 = parent_caps.clone();
         let w2 = tokio::spawn(async move {
-            hub_w2.wait_for_overrun_settle(route, &CancelCheck::never()).await
+            hub_w2
+                .wait_for_overrun_settle(route, &parent_caps_w2, &CancelCheck::never())
+                .await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         a2.clear_overrun_settling();
@@ -1434,7 +1502,9 @@ mod tests {
         a3.mark_overrun_settling();
         let hub_w3 = hub.clone();
         let w3 = tokio::spawn(async move {
-            hub_w3.wait_for_overrun_settle(route, &CancelCheck::never()).await
+            hub_w3
+                .wait_for_overrun_settle(route, &parent_caps, &CancelCheck::never())
+                .await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         drop(a3);
@@ -1444,5 +1514,46 @@ mod tests {
         };
         assert!(matches!(res3, OverrunWait::Ready));
         assert!(crate::util::lock(&hub.route_holds.map).is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_for_room_wakes_on_custom_cancel_check_from_fn() {
+        use std::sync::atomic::AtomicBool;
+        let hub = test_hub();
+        let route = test_route("custom-cancel-from-fn");
+        let usd_100 = match Usd::from_micro_usd(100) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+        let (p_active, _) = hub.begin_pending_reserve(route, usd_100);
+        let _active = p_active.promote_to_active(usd_100);
+        let (ours, release_before) = hub.begin_pending_reserve(route, usd_100);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_ref = Arc::clone(&cancelled);
+        let cancel = CancelCheck::from_fn(move || cancelled_ref.load(Ordering::SeqCst));
+
+        let hub2 = hub.clone();
+        let waiter = tokio::spawn(async move {
+            hub2.wait_for_room(
+                ours,
+                release_before,
+                exhausted_unknown(100, 100, 100),
+                Weighed::AtTheLimit,
+                &cancel,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        cancelled.store(true, Ordering::SeqCst);
+
+        let outcome = match tokio::time::timeout(Duration::from_secs(2), waiter).await {
+            Ok(Ok(out)) => out,
+            other => panic!("wait_for_room hung on CancelCheck::from_fn: {other:?}"),
+        };
+        assert!(
+            matches!(outcome, WaitOutcome::Cancelled),
+            "expected WaitOutcome::Cancelled on custom CancelCheck::from_fn"
+        );
     }
 }
