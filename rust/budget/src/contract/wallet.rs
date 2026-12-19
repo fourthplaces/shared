@@ -140,7 +140,7 @@ fn is_a_repeated_key(e: &WalletError) -> bool {
 // ---- authority for named-work checks ------------------------------------------------------------
 
 /// An authority that always passes, for checks that need `Allowance::work` without a real worker.
-fn suite_authority(fx: &Fixture) -> crate::authority::Authority {
+pub(super) fn suite_authority(fx: &Fixture) -> crate::authority::Authority {
     match fx.kind() {
         Kind::Fake => fx.fake().authority().0,
         Kind::Pg => crate::pg::authority(std::sync::Arc::new(SuiteAuthority)),

@@ -359,6 +359,9 @@ async fn voided_retry_under_races_to_one_dispatch() {
         .pay_once(key, PRICE, || async { Err::<Eff, _>(err(FailCost::not_acted_on(REFUSED))) })
         .await;
     assert!(matches!(first, Err(PayError::Call { .. })));
+    // `pay_once` delivers `PayError::Call` before Step 5 settles the reservation asynchronously;
+    // flush so the row has landed as `Voided` before racing 48 replay callers against it.
+    amb.fake.flush().await;
     let n = Arc::new(AtomicU32::new(0));
     let mut hs = vec![];
     for _ in 0..48 {
