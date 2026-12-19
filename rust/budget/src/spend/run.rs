@@ -360,9 +360,10 @@ impl CloseGuard {
         }
     }
 
-    /// Voids this call's own reservation; a failed void goes to the outbox. Keeps `Phase::Reserved`
-    /// across the await so a task abort mid-void still hands the hold to the outbox. Returns after
-    /// one attempt: the caller's answer never waits for a down ledger twice.
+    /// Voids this call's own reservation; a transient ledger fault goes to the outbox (a bug fault
+    /// stops per Rule (21)). Keeps `Phase::Reserved` across the await so a task abort mid-void
+    /// still hands the hold to the outbox. Returns after one attempt: the caller's answer never
+    /// waits for a down ledger twice.
     async fn void_now(&mut self) {
         let r = self
             .engine
@@ -372,6 +373,15 @@ impl CloseGuard {
             Ok(voided) => {
                 if let Phase::Reserved(hold) = std::mem::replace(&mut self.phase, Phase::Done) {
                     hold.finish(CloseOutcome::of_void(voided));
+                }
+            }
+            Err(fault) if fault.is_bug() => {
+                tracing::error!(
+                    ?fault,
+                    "void answered with a bug fault; stopped, never retried, the sweep closes the row"
+                );
+                if let Phase::Reserved(hold) = std::mem::replace(&mut self.phase, Phase::Done) {
+                    hold.finish(CloseOutcome::NoHeadroomFreed);
                 }
             }
             Err(_) => {
@@ -393,9 +403,9 @@ impl CloseGuard {
         }
     }
 
-    /// Settles this call's `InFlight` reservation; any ledger fault goes to the outbox. Keeps
-    /// `Phase::InFlight` across the await so a task abort mid-settle still hands the hold and
-    /// latest `Actual` to the outbox.
+    /// Settles this call's `InFlight` reservation; a transient ledger fault goes to the outbox (a
+    /// bug fault stops per Rule (21)). Keeps `Phase::InFlight` across the await so a task abort
+    /// mid-settle still hands the hold and latest `Actual` to the outbox.
     async fn settle_now(&mut self) {
         let (ticket, actual) = match &self.phase {
             Phase::InFlight { ticket, actual, .. } => (ticket.clone(), *actual),
@@ -411,6 +421,17 @@ impl CloseGuard {
             }
             Err(e @ (SettleError::Conflict { .. } | SettleError::UnknownReservation(_))) => {
                 tracing::error!(?e, "settle answered with a bug; dropped, never retried");
+                if let Phase::InFlight { hold, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Done)
+                {
+                    hold.finish(CloseOutcome::NoHeadroomFreed);
+                }
+            }
+            Err(SettleError::Ledger(fault)) if fault.is_bug() => {
+                tracing::error!(
+                    ?fault,
+                    "settle answered with a bug fault; stopped, never retried, the sweep closes the row"
+                );
                 if let Phase::InFlight { hold, .. } =
                     std::mem::replace(&mut self.phase, Phase::Done)
                 {

@@ -150,13 +150,14 @@ enum Envelope {
 /// Whether a completed (or abandoned) close may have freed headroom in the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseOutcome {
-    /// A stated settle or released/already-closed void committed: ledger counters moved (or may
-    /// have moved on a lost-reply retry), so waiting siblings should observe a release bump and
-    /// retry admission.
+    /// A stated settle below its hold/unknown bound, a lost-reply retry of a stated settle, or a
+    /// released/already-closed void committed: ledger headroom may have increased, so waiting
+    /// siblings should observe a release bump and retry admission.
     MayHaveFreed,
-    /// No headroom was freed: `Unknown` close (Rule U keeps the hold counted), `Tombstoned` or
-    /// `NotYours` void (no row existed for this attempt), or a terminal bug / dead-outbox orphan
-    /// that left the row for the sweep. Waiters re-evaluate without bumping `release_seq`.
+    /// No headroom was freed: a stated settle at or above its hold/unknown bound (`cost >= held`),
+    /// an `Unknown` close (Rule U keeps the hold counted), a `Tombstoned` or `NotYours` void (no
+    /// row existed for this attempt), or a terminal bug / dead-outbox orphan that left the row for
+    /// the sweep. Waiters re-evaluate without bumping `release_seq`.
     NoHeadroomFreed,
 }
 
@@ -164,11 +165,26 @@ impl CloseOutcome {
     pub(crate) fn of_settle(settlement: Settlement) -> Self {
         match settlement {
             Settlement::Closed {
-                charged: Charged::Amount(_),
-                ..
+                held,
+                charged: Charged::Amount(cost),
+            } => {
+                if cost < held {
+                    CloseOutcome::MayHaveFreed
+                } else {
+                    CloseOutcome::NoHeadroomFreed
+                }
             }
-            | Settlement::Corrected { .. }
-            | Settlement::AlreadyClosed {
+            Settlement::Corrected {
+                was_unknown_at,
+                charged,
+            } => {
+                if charged < was_unknown_at {
+                    CloseOutcome::MayHaveFreed
+                } else {
+                    CloseOutcome::NoHeadroomFreed
+                }
+            }
+            Settlement::AlreadyClosed {
                 charged: Charged::Amount(_),
             } => CloseOutcome::MayHaveFreed,
             Settlement::Closed {
@@ -1287,6 +1303,90 @@ mod tests {
             unconfirmed: u(unconfirmed),
             asked: u(asked),
         }
+    }
+
+    #[test]
+    fn close_outcome_of_settle_only_frees_when_charge_beats_hold() {
+        let u = |v| match Usd::from_micro_usd(v) {
+            Ok(x) => x,
+            Err(e) => panic!("valid micro_usd {v}: {e}"),
+        };
+
+        // Closed with stated amount: frees headroom iff cost < held.
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Closed {
+                held: u(100),
+                charged: Charged::Amount(u(99)),
+            }),
+            CloseOutcome::MayHaveFreed
+        );
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Closed {
+                held: u(100),
+                charged: Charged::Amount(u(0)),
+            }),
+            CloseOutcome::MayHaveFreed
+        );
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Closed {
+                held: u(100),
+                charged: Charged::Amount(u(100)),
+            }),
+            CloseOutcome::NoHeadroomFreed
+        );
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Closed {
+                held: u(100),
+                charged: Charged::Amount(u(150)),
+            }),
+            CloseOutcome::NoHeadroomFreed
+        );
+
+        // Corrected from Unknown: frees headroom iff charged < was_unknown_at.
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Corrected {
+                was_unknown_at: u(100),
+                charged: u(40),
+            }),
+            CloseOutcome::MayHaveFreed
+        );
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Corrected {
+                was_unknown_at: u(100),
+                charged: u(100),
+            }),
+            CloseOutcome::NoHeadroomFreed
+        );
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Corrected {
+                was_unknown_at: u(100),
+                charged: u(120),
+            }),
+            CloseOutcome::NoHeadroomFreed
+        );
+
+        // Lost-reply retries return AlreadyClosed without held amount: keep MayHaveFreed for Amount.
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::AlreadyClosed {
+                charged: Charged::Amount(u(100)),
+            }),
+            CloseOutcome::MayHaveFreed
+        );
+
+        // Rule U: Unknown never frees headroom.
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::Closed {
+                held: u(100),
+                charged: Charged::Unknown,
+            }),
+            CloseOutcome::NoHeadroomFreed
+        );
+        assert_eq!(
+            CloseOutcome::of_settle(Settlement::AlreadyClosed {
+                charged: Charged::Unknown,
+            }),
+            CloseOutcome::NoHeadroomFreed
+        );
     }
 
     #[test]

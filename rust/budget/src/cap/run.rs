@@ -393,6 +393,14 @@ where
         Ok(SealedRead::Sum(sum)) => Spent::Sealed(sum),
         // Sealed, and nothing to retry: the figure itself is what cannot be said.
         Ok(SealedRead::Unsayable(fault)) => Spent::Unread { fault },
+        Err(fault) if fault.is_bug() => {
+            tracing::error!(
+                meter = %meter.uuid(),
+                ?fault,
+                "seal answered with a bug fault; stopped, never retried, the sweep seals the meter"
+            );
+            Spent::Unread { fault }
+        }
         Err(fault) => {
             if hub.submit_seal(engine.clone(), meter).is_err() {
                 tracing::error!(

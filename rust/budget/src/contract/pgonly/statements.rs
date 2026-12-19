@@ -274,8 +274,8 @@ pub(in super::super) async fn c27(fx: &Fixture) {
     assert!(matches!(e, LedgerFault::Bug { .. }), "{e:?}");
     assert_open(fx, &[u.root, u.leaf], "a failed COMMIT").await;
     // ... and through `with_work`: the closure's work stands, the figure is Unread, the key stays
-    // open. The refusal is a Bug fault, so the outbox stops on it ((21)) and the meter stays open for
-    // the app's sweep even after the fault is gone (this used to assert the outbox retried it).
+    // open. The refusal is a Bug fault, so the seal is neither queued to the outbox nor retried
+    // ((21)), and the meter stays open for the app's sweep even after the fault is gone.
     let key = WorkKey::from(Uuid::new_v4());
     let capped = alw.with_work(&key, |_spend| async { 1 }).await.must();
     assert_eq!(capped.value, 1);
@@ -288,6 +288,11 @@ pub(in super::super) async fn c27(fx: &Fixture) {
         ),
         "{:?}",
         capped.cap_spent
+    );
+    assert_eq!(
+        fx.hub.pending().seals,
+        0,
+        "a bug-faulted seal must not be queued to the outbox"
     );
     assert_open(fx, &[key.meter()], "a failed COMMIT through with_work").await;
     exec(fx, "DROP TRIGGER refuse ON budget.meter").await;
