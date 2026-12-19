@@ -929,16 +929,16 @@ pub(super) async fn c109(fx: &Fixture) {
     );
 }
 
-/// C110 (`rootsignal#1372`):
+/// C110:
 /// Active holds stay tracked across async outbox settlement, reserve storms, and runtime abort
 /// mid-reserve — on BOTH Fake and Postgres with verified `ScriptedEngine` fault injection.
 /// (a) Deterministic outbox stall handoff (`FailNext(Settle)` -> `StallBefore(Settle)`): a sibling
 ///     refused while the sole cap-filling hold is parked in the outbox MUST wait (not false
 ///     `OutOfMoney`) and succeed once the outbox settle commits.
-/// (b) Under a `$0.40` soft allocation with a `$0.36` hard child cap (matching Scout's
-///     `open_capped`), 30 concurrent `$0.014` holds (`$0.42 > $0.36`) settling to `$0.002` with
-///     26 forced `Op::Settle` failures (`26 * $0.014 = $0.364 > $0.36` cap!) MUST all succeed
-///     with `$0.06` settled, `$0.00` overrun, zero `OutOfMoney`, and all 26 faults verified fired.
+/// (b) Under a `$0.40` soft allocation with a `$0.36` hard child cap, 30 concurrent `$0.014`
+///     holds (`$0.42 > $0.36`) settling to `$0.002` with 26 forced `Op::Settle` failures
+///     (`26 * $0.014 = $0.364 > $0.36` cap!) MUST all succeed with `$0.06` settled, `$0.00`
+///     overrun, zero `OutOfMoney`, and all 26 faults verified fired.
 /// (c) Deterministic runtime abort mid-reserve AFTER commit (`Script::Delay(Reserve)` +
 ///     `Script::StallBefore(Void)`): `CloseGuard::drop` promotes `Phase::Reserving` into a
 ///     tracked compensating void in the outbox so a sibling waits and succeeds instead of hitting
@@ -1041,9 +1041,9 @@ pub(super) async fn c110(fx: &Fixture) {
         .work(&root_key, fx.suite_authority())
         .await
         .must();
-    let scout_key = WorkKey::from(Uuid::new_v4());
-    let scout_cap = work.cap(&scout_key, usd(360_000)).await.must();
-    let spend = scout_cap.spend();
+    let child_key = WorkKey::from(Uuid::new_v4());
+    let child_cap = work.cap(&child_key, usd(360_000)).await.must();
+    let spend = child_cap.spend();
 
     let settles_before = fx.st.op_count(Op::Settle);
     let fault_count = 26usize;
@@ -1090,7 +1090,7 @@ pub(super) async fn c110(fx: &Fixture) {
         fault_count,
         fx.st.op_count(Op::Settle) - settles_before
     );
-    let sum = scout_cap.close().await.must();
+    let sum = child_cap.close().await.must();
     match sum {
         crate::reads::Sum::Final { total, listed } => {
             assert_eq!(total, usd(60_000), "exact settled spend across 30 calls");
@@ -1098,14 +1098,14 @@ pub(super) async fn c110(fx: &Fixture) {
         }
         other => panic!("expected Final sum after flush, got {other:?}"),
     }
-    let scout_meter = MeterId::of_child(root_key.meter(), &scout_key);
-    let scout_buckets = fx
+    let child_meter = MeterId::of_child(root_key.meter(), &child_key);
+    let child_buckets = fx
         .ledger
-        .spend_at(Counted::Meter(scout_meter))
+        .spend_at(Counted::Meter(child_meter))
         .await
         .must();
     assert_eq!(
-        scout_buckets.parts().overrun,
+        child_buckets.parts().overrun,
         Usd::ZERO,
         "zero overrun across 30 calls"
     );
@@ -1114,7 +1114,7 @@ pub(super) async fn c110(fx: &Fixture) {
         "root work must record no overrun"
     );
     assert!(
-        fx.ledger.overrun_at(scout_meter).await.must().is_none(),
+        fx.ledger.overrun_at(child_meter).await.must().is_none(),
         "child cap must record no overrun"
     );
     let _ = work.close().await.must();
