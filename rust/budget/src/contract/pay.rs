@@ -928,3 +928,135 @@ pub(super) async fn c109(fx: &Fixture) {
         "route_holds must prune cleanly once all holds and waiters exit (no memory leak)"
     );
 }
+
+/// C110 (`rootsignal#1372`):
+/// (a) Under a `$0.40` soft allocation with a 90% hard child cap (`$0.36`, matching Scout's
+///     `open_capped`), 30 concurrent `$0.014` holds (`$0.42 > $0.36`) settling to `$0.002` —
+///     even when initial settles fail transiently and hand off to the async outbox — MUST wait
+///     and ALL 30 MUST succeed with `$0.06` settled, `$0.00` overrun, and zero `OutOfMoney`.
+/// (b) `Spend::should_wind_down()` on a soft allocation MUST ignore temporary `unconfirmed`
+///     holds and return `true` ONLY once settled spend reaches the allocation cap.
+pub(super) async fn c110(fx: &Fixture) {
+    use crate::ids::WorkKey;
+    use uuid::Uuid;
+
+    let payer = fx.capped_payer(DayCap::Unmetered).await;
+
+    // (a) 30 concurrent $0.014 holds ($0.42 total) under a $0.36 hard child cap, with 10 forced
+    //     transient `Op::Settle` failures routing settlements through the async outbox!
+    let akey = crate::fakes::test_allowance_key();
+    let soft = fx.cap_ledger.allocation(payer, &akey, usd(400_000)).await.must();
+    let root_key = WorkKey::from(Uuid::new_v4());
+    let work = soft
+        .work(&root_key, super::wallet::suite_authority(fx))
+        .await
+        .must();
+    let scout_key = WorkKey::from(Uuid::new_v4());
+    let scout_cap = work.cap(&scout_key, usd(360_000)).await.must();
+    let spend = scout_cap.spend();
+
+    for _ in 0..10 {
+        fx.st.push(Script::FailNext {
+            op: Op::Settle,
+            fault: LedgerFault::Unavailable,
+        });
+    }
+
+    let mut handles = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let s = spend.clone();
+        handles.push(tokio::spawn(async move {
+            s.pay(price(14_000), || async {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                Ok::<R, F>(R(CallCost::stated(usd(2_000))))
+            })
+            .await
+        }));
+    }
+
+    let mut succeeded = 0usize;
+    for h in handles {
+        let res = tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .must_with("concurrent hold storm deadlocked")
+            .must();
+        assert!(
+            res.is_ok(),
+            "30 concurrent $0.014 holds settling to $0.002 under $0.36 cap must not hit false OutOfMoney: {res:?}"
+        );
+        succeeded += 1;
+    }
+    assert_eq!(succeeded, 30);
+
+    fx.flush().await;
+    let sum = scout_cap.close().await.must();
+    match sum {
+        crate::reads::Sum::Final { total, .. } => {
+            assert_eq!(total, usd(60_000), "exact settled spend across 30 calls");
+        }
+        other => panic!("expected Final sum after flush, got {other:?}"),
+    }
+    let _ = work.close().await.must();
+    assert_eq!(
+        fx.hub.route_holds_len(),
+        0,
+        "route_holds must prune cleanly once outbox-settled holds finish"
+    );
+
+    // (b) `should_wind_down()` on a soft allocation ignores temporary unconfirmed holds and flips
+    //     to `true` ONLY once settled spend reaches the allocation target.
+    let akey_soft = crate::fakes::test_allowance_key();
+    let soft_wd = fx
+        .cap_ledger
+        .allocation(payer, &akey_soft, usd(100_000))
+        .await
+        .must();
+    let wd_work = soft_wd
+        .work(&WorkKey::from(Uuid::new_v4()), super::wallet::suite_authority(fx))
+        .await
+        .must();
+    let wd_spend = wd_work.spend();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (s_started, s_release, s_bg) = (started.clone(), release.clone(), wd_spend.clone());
+    let parked = tokio::spawn(async move {
+        s_bg.pay(price(100_000), move || async move {
+            s_started.notify_one();
+            s_release.notified().await;
+            Ok::<R, F>(R(CallCost::stated(usd(20_000))))
+        })
+        .await
+    });
+    started.notified().await;
+
+    assert_eq!(
+        wd_spend.should_wind_down().await,
+        Ok(false),
+        "temporary unconfirmed hold reaching cap must NOT trip should_wind_down()"
+    );
+    release.notify_one();
+    parked.await.must().must();
+    fx.flush().await;
+    assert_eq!(
+        wd_spend.should_wind_down().await,
+        Ok(false),
+        "$0.02 settled < $0.10 cap must stay false"
+    );
+
+    wd_spend
+        .pay(price(80_000), || async {
+            Ok::<R, F>(R(CallCost::stated(usd(80_000))))
+        })
+        .await
+        .must();
+    fx.flush().await;
+    assert_eq!(
+        wd_spend.should_wind_down().await,
+        Ok(true),
+        "$0.10 settled >= $0.10 cap must wind down honestly"
+    );
+    let _ = wd_work.close().await.must();
+    fx.flush().await;
+    assert_eq!(fx.hub.route_holds_len(), 0);
+}

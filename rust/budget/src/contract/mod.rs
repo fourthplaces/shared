@@ -170,6 +170,7 @@ checks! {
     "C107", Both, "a reserved purchase carries through midnight and settles its original bill once" => work::c107;
     "C108", Both, "a purchase can settle above its hold and records the excess once" => work::c108;
     "C109", Both, "concurrent calls wait for in-flight sibling holds on the same route to settle instead of false OutOfMoney" => pay::c109;
+    "C110", Both, "active holds stay tracked across outbox async settlement and reserve storms while soft should_wind_down ignores unconfirmed holds" => pay::c110;
 }
 
 /// Every check id, in run order.

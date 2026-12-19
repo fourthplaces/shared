@@ -382,7 +382,7 @@ impl Engine for PgCore {
         let g = |e: sqlx::Error| fault_of(e, Table::Allowance);
         let mut conn = self.acquire().await?;
         let row: Option<(bool,)> = sqlx::query_as(
-            "SELECT a.is_soft AND a.spent_micro_usd >= c.max_micro_usd
+            "SELECT a.is_soft AND (a.spent_micro_usd - a.unconfirmed_micro_usd) >= c.max_micro_usd
                FROM budget.allowance a
                JOIN budget.meter m ON m.allowance = a.allowance
                JOIN budget.allowance_cap c ON c.allowance = a.allowance

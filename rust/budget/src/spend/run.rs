@@ -347,9 +347,11 @@ impl CloseGuard {
         self.done();
     }
 
-    async fn hand_off(&self, item: PendingClose) {
-        if let Err(item) = self.hub.submit(self.engine.clone(), item) {
+    async fn hand_off(&mut self, item: PendingClose) {
+        let hold = self.active_hold.take();
+        if let Err((item, hold)) = self.hub.submit_with_hold(self.engine.clone(), item, hold) {
             self.hub.close_inline(&*self.engine, item).await;
+            drop(hold);
         }
     }
 }
@@ -368,7 +370,8 @@ impl Drop for CloseGuard {
             }
             Phase::Done => return,
         };
-        if let Err(item) = self.hub.submit(self.engine.clone(), item) {
+        let hold = self.active_hold.take();
+        if let Err((item, _hold)) = self.hub.submit_with_hold(self.engine.clone(), item, hold) {
             self.hub.orphan(&item);
             tracing::error!(id = %self.id.uuid(), "outbox is gone: the row stays open for the sweep");
         }
@@ -435,18 +438,24 @@ where
         sent_or_gone(tx.send(Delivered { outcome, ack }));
     };
 
-    // Step 1: reserve. If refused solely because admitted sibling calls on this same route are
-    // temporarily holding the headroom, wait for a sibling settle/void and re-try admission.
+    // Step 1: reserve. If refused solely because admitted (or concurrently admitting) sibling
+    // calls on this same route are temporarily holding the headroom, wait for a sibling
+    // settle/void and re-try admission.
     let t0 = guard.hub.clock().now();
     let mut retried_stale = false;
     let admitted = loop {
         let release_before = guard.hub.release_seq();
+        let pending_reserve = guard.hub.begin_pending_reserve(route, hold.amount());
         let reserved = engine
             .reserve(id, hold, &route, &attempt, weighed, authority.as_ref())
             .await;
         match reserved {
-            Ok(Reserve::Admitted(a)) => break a,
+            Ok(Reserve::Admitted(a)) => {
+                guard.active_hold = Some(pending_reserve.promote_to_active(a.held));
+                break a;
+            }
             Ok(Reserve::Replayed(rep)) => {
+                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
@@ -464,6 +473,9 @@ where
                 return reply(outcome, tx);
             }
             Ok(Reserve::Exhausted(e)) => {
+                // Drop our own rejected pending reserve BEFORE checking siblings so we never
+                // count our own refused request as reducible headroom.
+                drop(pending_reserve);
                 match guard
                     .hub
                     .wait_for_room(route, release_before, e, weighed, &cancel, &mut retried_stale)
@@ -498,24 +510,30 @@ where
                 }
             }
             Ok(Reserve::Sealed(reason)) => {
+                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
                 return reply(Outcome::Stopped(Stopped::Sealed { reason }), tx);
             }
             Ok(Reserve::NoAuthority(failed)) => {
+                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
                 return reply(Outcome::Stopped(Stopped::Authority(failed)), tx);
             }
             Err(ReserveError::Misuse(m)) => {
+                drop(pending_reserve);
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 guard.done();
                 return reply(Outcome::Stopped(Stopped::Misuse(m)), tx);
             }
             Err(ReserveError::Ledger(fault)) => {
+                // Promote to active BEFORE voiding so if our lost reply committed a row and
+                // void hands off to the outbox, siblings still see it as reducible until voided.
+                guard.active_hold = Some(pending_reserve.promote_to_active(hold.amount()));
                 let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
                 tracing::Span::current().record("reserve_ms", reserve_ms);
                 // Its own lost reply may have committed a row: void exactly what this attempt wrote.
@@ -532,7 +550,6 @@ where
     };
     let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
     tracing::Span::current().record("reserve_ms", reserve_ms);
-    guard.active_hold = Some(guard.hub.track_active_hold(route, admitted.held));
     let ticket = admitted.ticket;
     let paid_ref = ticket.paid_ref;
 

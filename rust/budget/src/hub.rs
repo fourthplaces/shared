@@ -126,6 +126,7 @@ enum Envelope {
     Close {
         engine: Arc<dyn Engine>,
         item: PendingClose,
+        active_hold: Option<ActiveHold>,
     },
     /// Test hook: the outbox thread exits at once (C51g).
     #[cfg(feature = "fakes")]
@@ -134,16 +135,119 @@ enum Envelope {
 
 struct RouteHoldState {
     active_micro_usd: u64,
+    pending_reserves_micro_usd: u64,
     release_seq: u64,
     waiters: usize,
     notify: Arc<Notify>,
 }
 
+/// Shared per-route hold tracker held by both [`Hub`] and [`ActiveHold`]/[`PendingReserve`]
+/// without referencing `Hub::tx` (preventing any `Arc` cycle with the outbox channel).
+#[derive(Default)]
+struct RouteHolds {
+    map: Mutex<HashMap<Route, RouteHoldState>>,
+    /// Monotonic counter incremented ONLY when an `ActiveHold` is released (meaning Postgres
+    /// actually freed an admitted hold). Read lock-free before `engine.reserve` so a sibling
+    /// that settles and prunes its map entry during the RPC is still detected (zero ABA).
+    release_seq: AtomicU64,
+}
+
+impl RouteHolds {
+    fn release_seq(&self) -> u64 {
+        self.release_seq.load(Ordering::SeqCst)
+    }
+
+    fn begin_pending_reserve(self: &Arc<Self>, route: Route, hold_micro_usd: u64) -> PendingReserve {
+        {
+            let mut map = crate::util::lock(&self.map);
+            let entry = map.entry(route).or_insert_with(|| RouteHoldState {
+                active_micro_usd: 0,
+                pending_reserves_micro_usd: 0,
+                release_seq: 0,
+                waiters: 0,
+                notify: Arc::new(Notify::new()),
+            });
+            entry.pending_reserves_micro_usd =
+                entry.pending_reserves_micro_usd.saturating_add(hold_micro_usd);
+        }
+        PendingReserve {
+            holds: Arc::clone(self),
+            route,
+            reserved_micro_usd: hold_micro_usd,
+            disarmed: false,
+        }
+    }
+}
+
+/// RAII token held across `engine.reserve(...)` so concurrent siblings seeing Postgres's freshly
+/// committed `unconfirmed_micro_usd` before Tokio polls this task past `.await` still account for
+/// this in-flight admission. Atomically promotes into [`ActiveHold`] on `Reserve::Admitted` with
+/// zero gap; drops and notifies waiters on refusal/error without bumping `release_seq`.
+pub(crate) struct PendingReserve {
+    holds: Arc<RouteHolds>,
+    route: Route,
+    reserved_micro_usd: u64,
+    disarmed: bool,
+}
+
+impl PendingReserve {
+    pub(crate) fn promote_to_active(mut self, held: Usd) -> ActiveHold {
+        let held_micro_usd = held.micro_usd();
+        {
+            let mut map = crate::util::lock(&self.holds.map);
+            let entry = map.entry(self.route).or_insert_with(|| RouteHoldState {
+                active_micro_usd: 0,
+                pending_reserves_micro_usd: 0,
+                release_seq: 0,
+                waiters: 0,
+                notify: Arc::new(Notify::new()),
+            });
+            entry.pending_reserves_micro_usd = entry
+                .pending_reserves_micro_usd
+                .saturating_sub(self.reserved_micro_usd);
+            entry.active_micro_usd = entry.active_micro_usd.saturating_add(held_micro_usd);
+        }
+        self.disarmed = true;
+        ActiveHold {
+            holds: Arc::clone(&self.holds),
+            route: self.route,
+            held_micro_usd,
+        }
+    }
+}
+
+impl Drop for PendingReserve {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let notify = {
+            let mut map = crate::util::lock(&self.holds.map);
+            let Some(state) = map.get_mut(&self.route) else {
+                return;
+            };
+            state.pending_reserves_micro_usd = state
+                .pending_reserves_micro_usd
+                .saturating_sub(self.reserved_micro_usd);
+            let notify = Arc::clone(&state.notify);
+            if state.active_micro_usd == 0
+                && state.pending_reserves_micro_usd == 0
+                && state.waiters == 0
+            {
+                map.remove(&self.route);
+            }
+            notify
+        };
+        notify.notify_waiters();
+    }
+}
+
 /// RAII token for an admitted in-flight hold on one `Route`. Only minted AFTER `Reserve::Admitted`
-/// and dropped AFTER `settle` or `void` finishes (or hands off to the outbox), so waiting siblings
-/// never count themselves and wake as soon as headroom is released.
+/// and kept alive until `settle` or `void` actually commits in Postgres (including across async
+/// outbox retries), so waiting siblings never count in-flight settlements as irreducible and wake
+/// as soon as headroom is genuinely freed.
 pub(crate) struct ActiveHold {
-    hub: Arc<Hub>,
+    holds: Arc<RouteHolds>,
     route: Route,
     held_micro_usd: u64,
 }
@@ -151,15 +255,18 @@ pub(crate) struct ActiveHold {
 impl Drop for ActiveHold {
     fn drop(&mut self) {
         let notify = {
-            let mut map = crate::util::lock(&self.hub.route_holds);
-            let next_seq = self.hub.release_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut map = crate::util::lock(&self.holds.map);
+            let next_seq = self.holds.release_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let Some(state) = map.get_mut(&self.route) else {
                 return;
             };
             state.active_micro_usd = state.active_micro_usd.saturating_sub(self.held_micro_usd);
             state.release_seq = next_seq;
             let notify = Arc::clone(&state.notify);
-            if state.active_micro_usd == 0 && state.waiters == 0 {
+            if state.active_micro_usd == 0
+                && state.pending_reserves_micro_usd == 0
+                && state.waiters == 0
+            {
                 map.remove(&self.route);
             }
             notify
@@ -169,18 +276,21 @@ impl Drop for ActiveHold {
 }
 
 /// Keeps `RouteHoldState::waiters` exact even on early return or task abort, and prunes the map
-/// entry once both active holds and waiters reach zero so `route_holds` never leaks.
+/// entry once active holds, pending reserves, and waiters reach zero so `route_holds` never leaks.
 struct WaiterGuard<'a> {
-    hub: &'a Hub,
+    holds: &'a RouteHolds,
     route: Route,
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        let mut map = crate::util::lock(&self.hub.route_holds);
+        let mut map = crate::util::lock(&self.holds.map);
         if let Some(state) = map.get_mut(&self.route) {
             state.waiters = state.waiters.saturating_sub(1);
-            if state.active_micro_usd == 0 && state.waiters == 0 {
+            if state.active_micro_usd == 0
+                && state.pending_reserves_micro_usd == 0
+                && state.waiters == 0
+            {
                 map.remove(&self.route);
             }
         }
@@ -232,11 +342,7 @@ pub(crate) struct Hub {
     /// of one ledger holds the hub, and the app states the number once, for the whole ledger.
     overshoot: Usd,
     clock: Clock,
-    route_holds: Mutex<HashMap<Route, RouteHoldState>>,
-    /// Monotonic counter incremented ONLY when an `ActiveHold` is released. Read lock-free before
-    /// `engine.reserve` so a sibling that settles and prunes its map entry during the RPC is still
-    /// detected (zero ABA, zero fast-path lock).
-    release_seq: AtomicU64,
+    route_holds: Arc<RouteHolds>,
     #[cfg(feature = "fakes")]
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Test hook (C62): parks ONE task at the first await after its call completed.
@@ -267,8 +373,7 @@ impl Hub {
             seal_wait,
             overshoot,
             clock,
-            route_holds: Mutex::new(HashMap::new()),
-            release_seq: AtomicU64::new(0),
+            route_holds: Arc::new(RouteHolds::default()),
             #[cfg(feature = "fakes")]
             thread: std::sync::Mutex::new(Some(handle)),
             #[cfg(feature = "fakes")]
@@ -295,40 +400,26 @@ impl Hub {
     /// Monotonic release counter captured lock-free BEFORE `engine.reserve`, so a sibling that
     /// settles (even if it prunes the map entry) while the reserve RPC is in flight is observed.
     pub(crate) fn release_seq(&self) -> u64 {
-        self.release_seq.load(Ordering::SeqCst)
+        self.route_holds.release_seq()
     }
 
     #[cfg(feature = "contract-suite")]
     pub(crate) fn route_holds_len(&self) -> usize {
-        crate::util::lock(&self.route_holds).len()
+        crate::util::lock(&self.route_holds.map).len()
     }
 
-    /// Records an admitted hold on `route`. Released on drop (after settle/void completes or hands
-    /// off to the outbox), waking any siblings waiting for headroom on this route. Does NOT bump
-    /// `release_seq`: only releasing a hold frees room.
-    pub(crate) fn track_active_hold(self: &Arc<Self>, route: Route, held: Usd) -> ActiveHold {
-        let held_micro_usd = held.micro_usd();
-        {
-            let mut map = crate::util::lock(&self.route_holds);
-            let entry = map.entry(route).or_insert_with(|| RouteHoldState {
-                active_micro_usd: 0,
-                release_seq: 0,
-                waiters: 0,
-                notify: Arc::new(Notify::new()),
-            });
-            entry.active_micro_usd = entry.active_micro_usd.saturating_add(held_micro_usd);
-        }
-        ActiveHold {
-            hub: Arc::clone(self),
-            route,
-            held_micro_usd,
-        }
+    /// Marks an in-flight `engine.reserve` attempt on `route` before the RPC begins. Promote to an
+    /// [`ActiveHold`] via [`PendingReserve::promote_to_active`] upon `Reserve::Admitted` so there
+    /// is zero gap between Postgres committing `unconfirmed_micro_usd` and `Hub`'s hold tracking.
+    pub(crate) fn begin_pending_reserve(&self, route: Route, held: Usd) -> PendingReserve {
+        self.route_holds
+            .begin_pending_reserve(route, held.micro_usd())
     }
 
     /// Wakes every task waiting for temporary in-flight holds to settle (called on cancel/drop so
     /// a cancelled Spend never waits for a slow sibling call).
     pub(crate) fn wake_all_route_waiters(&self) {
-        let notifies: Vec<Arc<Notify>> = crate::util::lock(&self.route_holds)
+        let notifies: Vec<Arc<Notify>> = crate::util::lock(&self.route_holds.map)
             .values()
             .map(|s| Arc::clone(&s.notify))
             .collect();
@@ -337,10 +428,11 @@ impl Hub {
         }
     }
 
-    /// After `Reserve::Exhausted(e)`, decides whether admitted sibling calls on the same `route`
-    /// could free enough room when they settle. Returns `Exhausted` immediately when no active
-    /// holds on this route can cover the gap (including closed `Unknown` holds, overruns, or true
-    /// exhaustion); otherwise waits for the next settle/void/cancel without polling or timers.
+    /// After `Reserve::Exhausted(e)`, decides whether admitted (or in-flight admitting) sibling
+    /// calls on the same `route` could free enough room when they settle. Returns `Exhausted`
+    /// immediately when no active/pending holds on this route can cover the gap (including closed
+    /// `Unknown` holds, overruns, or true exhaustion); otherwise waits for the next
+    /// settle/void/cancel without polling or timers.
     pub(crate) async fn wait_for_room(
         &self,
         route: Route,
@@ -350,8 +442,13 @@ impl Hub {
         cancel: &CancelCheck,
         retried_stale: &mut bool,
     ) -> WaitOutcome {
+        let reducible = |state: &RouteHoldState| {
+            state
+                .active_micro_usd
+                .saturating_add(state.pending_reserves_micro_usd)
+        };
         let (notify, _guard) = {
-            let mut map = crate::util::lock(&self.route_holds);
+            let mut map = crate::util::lock(&self.route_holds.map);
             match map.get_mut(&route) {
                 Some(state) => {
                     if state.release_seq > release_before {
@@ -361,10 +458,17 @@ impl Hub {
                             WaitOutcome::Exhausted
                         };
                     }
-                    if could_fit_after_settle(exhausted, weighed, state.active_micro_usd) {
+                    let revocable = reducible(state);
+                    if could_fit_after_settle(exhausted, weighed, revocable) {
                         state.waiters += 1;
-                        (Arc::clone(&state.notify), WaiterGuard { hub: self, route })
-                    } else if state.active_micro_usd == 0
+                        (
+                            Arc::clone(&state.notify),
+                            WaiterGuard {
+                                holds: &self.route_holds,
+                                route,
+                            },
+                        )
+                    } else if revocable == 0
                         && exhausted.unconfirmed > Usd::ZERO
                         && !*retried_stale
                         && self.release_seq() != release_before
@@ -400,10 +504,10 @@ impl Hub {
             Err(p) => return WaitOutcome::CancelPanicked(p),
         }
         {
-            let map = crate::util::lock(&self.route_holds);
+            let map = crate::util::lock(&self.route_holds.map);
             match map.get(&route) {
                 Some(state) if state.release_seq > release_before => return WaitOutcome::Retry,
-                Some(state) if could_fit_after_settle(exhausted, weighed, state.active_micro_usd) => {}
+                Some(state) if could_fit_after_settle(exhausted, weighed, reducible(state)) => {}
                 _ => return WaitOutcome::Retry,
             }
         }
@@ -422,14 +526,33 @@ impl Hub {
         engine: Arc<dyn Engine>,
         item: PendingClose,
     ) -> Result<(), PendingClose> {
+        self.submit_with_hold(engine, item, None)
+            .map_err(|(item, _hold)| item)
+    }
+
+    /// Like [`submit`](Self::submit), transferring ownership of an [`ActiveHold`] to the outbox
+    /// task so it stays tracked until `retry_close` commits in Postgres (preventing siblings from
+    /// misclassifying async-settling rows as irreducible).
+    pub(crate) fn submit_with_hold(
+        &self,
+        engine: Arc<dyn Engine>,
+        item: PendingClose,
+        active_hold: Option<ActiveHold>,
+    ) -> Result<(), (PendingClose, Option<ActiveHold>)> {
         let counter = self.shared.counter(&item);
         counter.fetch_add(1, Ordering::SeqCst);
-        match self.tx.send(Envelope::Close { engine, item }) {
+        match self.tx.send(Envelope::Close {
+            engine,
+            item,
+            active_hold,
+        }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::SendError(env)) => {
                 counter.fetch_sub(1, Ordering::SeqCst);
                 match env {
-                    Envelope::Close { item, .. } => Err(item),
+                    Envelope::Close {
+                        item, active_hold, ..
+                    } => Err((item, active_hold)),
                     #[cfg(feature = "fakes")]
                     Envelope::Kill => unreachable!("only Hub::kill_outbox sends Kill"),
                 }
@@ -548,16 +671,25 @@ fn outbox_main(mut rx: mpsc::UnboundedReceiver<Envelope>, shared: Arc<Shared>, b
     rt.block_on(async move {
         let active = Arc::new((AtomicUsize::new(0), Notify::new()));
         while let Some(env) = rx.recv().await {
-            let (engine, item) = match env {
-                Envelope::Close { engine, item } => (engine, item),
+            let (engine, item, active_hold) = match env {
+                Envelope::Close {
+                    engine,
+                    item,
+                    active_hold,
+                } => (engine, item, active_hold),
                 #[cfg(feature = "fakes")]
                 Envelope::Kill => return,
             };
             active.0.fetch_add(1, Ordering::SeqCst);
             let (active, shared) = (active.clone(), shared.clone());
             tokio::spawn(async move {
+                let hold = active_hold;
                 let counter = shared.counter(&item);
                 retry_close(&*engine, item, backoff).await;
+                // Release `ActiveHold` ONLY after Postgres commits settlement/void so waiting
+                // siblings wake with the newly freed headroom, and BEFORE decrementing the flush
+                // counter so `flush()` also observes `route_holds` drained.
+                drop(hold);
                 counter.fetch_sub(1, Ordering::SeqCst);
                 shared.notify.notify_waiters();
                 active.0.fetch_sub(1, Ordering::SeqCst);

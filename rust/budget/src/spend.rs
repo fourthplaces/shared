@@ -194,9 +194,10 @@ impl Spend {
         }
     }
 
-    /// Whether the soft allocation behind this `Spend` has reached its target, counting all held
-    /// and settled amounts. `Ok(false)` for a hard allowance or an ambient Spend. A ledger fault
-    /// propagates; it must not be read as "nothing spent".
+    /// Whether the soft allocation behind this `Spend` has reached its target in settled spend
+    /// (excluding temporary unconfirmed holds so concurrent reservation spikes never trip an
+    /// irreversible wind-down). `Ok(false)` for a hard allowance or an ambient Spend. A ledger
+    /// fault propagates; it must not be read as "nothing spent".
     pub async fn should_wind_down(&self) -> Result<bool, LedgerFault> {
         #[cfg(any(feature = "pg", feature = "fakes"))]
         {
