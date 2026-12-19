@@ -26,7 +26,7 @@ use crate::engine::{
 use crate::errors::{
     corrupt, Exhausted, LedgerFault, Limit, Misuse, PayError, StartFailed, Stopped, Table,
 };
-use crate::hub::{CapCount, CloseOutcome, Hub, InFlight, RouteHold, WaitOutcome};
+use crate::hub::{CapCount, CloseOutcome, Hub, InFlight, OverrunWait, RouteHold, WaitOutcome};
 use crate::ids::{PaidRef, ReservationId};
 use crate::reads::Charge;
 use crate::span::Span;
@@ -413,11 +413,15 @@ impl CloseGuard {
                 let Phase::InFlight {
                     ticket,
                     actual,
-                    hold,
+                    mut hold,
                 } = std::mem::replace(&mut self.phase, Phase::Done)
                 else {
                     return;
                 };
+                // Ledger is unreachable right now: lift the inline overrun-settling barrier before
+                // handing off to the outbox so callers observing a down ledger fail fast instead of
+                // waiting indefinitely on outbox backoff.
+                hold.clear_overrun_settling();
                 let item = PendingClose::Settle {
                     ticket: ticket.clone(),
                     actual,
@@ -455,8 +459,9 @@ impl Drop for CloseGuard {
             Phase::InFlight {
                 ticket,
                 mut actual,
-                hold,
+                mut hold,
             } => {
+                hold.clear_overrun_settling();
                 if let (Actual::Stated { delivery, .. }, Some(taken)) = (&mut actual, &self.taken) {
                     if taken.load(Ordering::SeqCst) {
                         *delivery = Delivery::Received;
@@ -533,11 +538,32 @@ where
         sent_or_gone(tx.send(Delivered { outcome, ack }));
     };
 
-    // Step 1: reserve. If refused solely because admitted (or causally earlier reserving) sibling
-    // calls on this same route are temporarily holding the headroom, wait for a sibling
-    // settle/void and re-try admission.
+    // Step 1: reserve. Wait briefly if an earlier call on this cap already returned with a stated
+    // cost above its hold and its inline settle is still landing (so sequential `pay()` loops see
+    // `Limit::Overrun` instead of racing ahead of async Step 5 settlement). If refused solely
+    // because admitted (or causally earlier reserving) sibling calls on this same route are
+    // temporarily holding the headroom, wait for a sibling settle/void and re-try admission.
     let t0 = guard.hub.clock().now();
     let admitted = loop {
+        if matches!(route, Route::Cap(_)) && weighed == Weighed::AtTheLimit {
+            match guard.hub.wait_for_overrun_settle(route, &cancel).await {
+                OverrunWait::Ready => {}
+                OverrunWait::Cancelled => {
+                    let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
+                    tracing::Span::current().record("reserve_ms", reserve_ms);
+                    guard.done();
+                    return reply(Outcome::Stopped(Stopped::Cancelled), tx);
+                }
+                OverrunWait::CancelPanicked(p) => {
+                    tracing::error!(
+                        panic = %panic_text(&p),
+                        "a CancelCheck panicked while waiting for overrun settle"
+                    );
+                    guard.done();
+                    return reply(Outcome::Panicked(p), tx);
+                }
+            }
+        }
         let (pending_hold, release_before) = guard.hub.begin_pending_reserve(route, hold.amount());
         guard.phase = Phase::Reserving(pending_hold);
         let reserved = engine
@@ -650,6 +676,7 @@ where
     };
     let reserve_ms = (guard.hub.clock().now() - t0).num_milliseconds();
     tracing::Span::current().record("reserve_ms", reserve_ms);
+    let admitted_held = admitted.held;
     let ticket = admitted.ticket;
     let paid_ref = ticket.paid_ref;
 
@@ -708,6 +735,16 @@ where
     };
     #[cfg(feature = "fakes")]
     guard.hub.park_after_complete().await;
+    if matches!(route, Route::Cap(_))
+        && matches!(stored, Actual::Stated { cost, .. } if cost > admitted_held)
+    {
+        if let Phase::InFlight {
+            hold: route_hold, ..
+        } = &mut guard.phase
+        {
+            route_hold.mark_overrun_settling();
+        }
+    }
     let settle_started = guard.hub.clock().now();
     let outcome = match result {
         Ok(value) => Outcome::Sent { value, paid_ref },

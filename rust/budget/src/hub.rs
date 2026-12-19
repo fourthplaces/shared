@@ -183,6 +183,11 @@ struct RouteHoldState {
     active_micro_usd: u128,
     /// Count of live `Active` tokens on this route (keeps the entry pinned while any hold exists).
     active_count: usize,
+    /// Count of live `Active` holds on this `Route::Cap(_)` whose call already completed with
+    /// `stated cost > hold` and whose initial inline `engine.settle` is still in flight. Subsequent
+    /// `Weighed::AtTheLimit` calls wait for this to hit zero so they observe `Limit::Overrun` from
+    /// the ledger instead of racing ahead of async Step 5 settlement and spending more money.
+    overrun_settling: usize,
     /// In-flight `engine.reserve` attempts on this route: `(pending_id, hold_micro_usd)`.
     /// Only attempts with `pending_id <= cutoff_id` could causally have committed in the ledger
     /// before a refusal observed at `cutoff_id`.
@@ -205,6 +210,7 @@ impl RouteHoldState {
         Self {
             active_micro_usd: 0,
             active_count: 0,
+            overrun_settling: 0,
             pending: Vec::new(),
             last_release_seq: current_release_seq,
             waiters: 0,
@@ -214,7 +220,10 @@ impl RouteHoldState {
     }
 
     fn is_idle(&self) -> bool {
-        self.active_count == 0 && self.pending.is_empty() && self.waiters == 0
+        self.active_count == 0
+            && self.overrun_settling == 0
+            && self.pending.is_empty()
+            && self.waiters == 0
     }
 
     fn causal_pending(&self, cutoff_id: u64) -> (usize, u128) {
@@ -234,6 +243,16 @@ impl RouteHoldState {
             self.pending.swap_remove(pos);
         } else {
             tracing::error!(pending_id, "budget pending reserve missing during removal");
+        }
+    }
+
+    fn sub_overrun_settling(&mut self, route: Route) {
+        match self.overrun_settling.checked_sub(1) {
+            Some(n) => self.overrun_settling = n,
+            None => {
+                tracing::error!(?route, "budget overrun_settling count underflow");
+                self.overrun_settling = 0;
+            }
         }
     }
 
@@ -304,7 +323,10 @@ enum HoldPhase {
     Pending { id: u64 },
     /// Admitted (or compensating-void after `ReserveError::Ledger` / task abort mid-reserve):
     /// kept alive until its settle or void completes (including across async outbox retries).
-    Active { micro_usd: u64 },
+    Active {
+        micro_usd: u64,
+        overrun_settling: bool,
+    },
     /// Already accounted for and released; `Drop` is a no-op.
     Released,
 }
@@ -354,12 +376,67 @@ impl RouteHold {
         if let Some(notify) = pending_notify {
             self.phase = HoldPhase::Active {
                 micro_usd: held_micro_usd,
+                overrun_settling: false,
             };
             notify.notify_waiters();
         } else {
             self.phase = HoldPhase::Released;
         }
         self
+    }
+
+    /// Marks this active cap hold as having completed with a stated cost above its hold, before
+    /// Step 4 delivers the reply to the caller. Cleared automatically when Step 5 finishes
+    /// (`finish`, `clear_overrun_settling`, or `Drop`).
+    pub(crate) fn mark_overrun_settling(&mut self) {
+        if !matches!(self.route, Route::Cap(_)) {
+            return;
+        }
+        let HoldPhase::Active {
+            overrun_settling, ..
+        } = &mut self.phase
+        else {
+            return;
+        };
+        if *overrun_settling {
+            return;
+        }
+        let mut map = crate::util::lock(&self.holds.map);
+        if let Some(state) = map.get_mut(&self.route) {
+            state.overrun_settling += 1;
+            *overrun_settling = true;
+        } else {
+            tracing::error!(route = ?self.route, "route hold state missing during mark_overrun_settling");
+        }
+    }
+
+    /// Releases the inline overrun-settling barrier (e.g. when `settle_now` encounters a down
+    /// ledger and hands off to the outbox, or on task abort) so subsequent callers do not hang
+    /// indefinitely waiting on an unreachable ledger.
+    pub(crate) fn clear_overrun_settling(&mut self) {
+        let HoldPhase::Active {
+            overrun_settling, ..
+        } = &mut self.phase
+        else {
+            return;
+        };
+        if !*overrun_settling {
+            return;
+        }
+        *overrun_settling = false;
+        let active_notify = {
+            let mut map = crate::util::lock(&self.holds.map);
+            let Some(state) = map.get_mut(&self.route) else {
+                return;
+            };
+            state.sub_overrun_settling(self.route);
+            let notify = Arc::clone(&state.active_notify);
+            if state.is_idle() {
+                map.remove(&self.route);
+            }
+            notify
+        };
+        active_notify.notify_waiters();
     }
 
     /// Completes this hold with the outcome of its ledger close.
@@ -371,15 +448,22 @@ impl RouteHold {
     pub(crate) fn finish(mut self, outcome: CloseOutcome) {
         let phase = std::mem::replace(&mut self.phase, HoldPhase::Released);
         match phase {
-            HoldPhase::Active { micro_usd } => {
-                self.release_active(micro_usd, outcome == CloseOutcome::MayHaveFreed);
+            HoldPhase::Active {
+                micro_usd,
+                overrun_settling,
+            } => {
+                self.release_active(
+                    micro_usd,
+                    overrun_settling,
+                    outcome == CloseOutcome::MayHaveFreed,
+                );
             }
             HoldPhase::Pending { id } => self.release_pending(id),
             HoldPhase::Released => {}
         }
     }
 
-    fn release_active(&self, held_micro_usd: u64, bump_release_seq: bool) {
+    fn release_active(&self, held_micro_usd: u64, overrun_settling: bool, bump_release_seq: bool) {
         let active_notify = {
             let mut map = crate::util::lock(&self.holds.map);
             let next_seq = if bump_release_seq {
@@ -391,6 +475,9 @@ impl RouteHold {
                 return;
             };
             state.sub_active(self.route, held_micro_usd);
+            if overrun_settling {
+                state.sub_overrun_settling(self.route);
+            }
             if let Some(seq) = next_seq {
                 state.last_release_seq = seq;
             }
@@ -428,7 +515,10 @@ impl Drop for RouteHold {
             HoldPhase::Pending { id } => self.release_pending(id),
             // Conservative default: an active hold dropped without `finish(MayHaveFreed)` (e.g.
             // outbox dead / unwind) retires without claiming headroom was freed.
-            HoldPhase::Active { micro_usd } => self.release_active(micro_usd, false),
+            HoldPhase::Active {
+                micro_usd,
+                overrun_settling,
+            } => self.release_active(micro_usd, overrun_settling, false),
         }
     }
 }
@@ -456,6 +546,13 @@ impl Drop for WaiterGuard<'_> {
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum OverrunWait {
+    Ready,
+    Cancelled,
+    CancelPanicked(Box<dyn Any + Send>),
 }
 
 #[derive(Debug)]
@@ -597,6 +694,60 @@ impl Hub {
         crate::util::lock(&self.route_holds.map).len()
     }
 
+    /// If an earlier call on this cap already completed with a stated cost above its hold and its
+    /// initial inline `engine.settle` is still in flight, waits for that settle attempt to finish
+    /// before this `AtTheLimit` call asks the ledger to reserve. Prevents sequential `pay()` loops
+    /// from racing ahead of async Step 5 settlement and spending past an overrun cap.
+    pub(crate) async fn wait_for_overrun_settle(
+        &self,
+        route: Route,
+        cancel: &CancelCheck,
+    ) -> OverrunWait {
+        if !matches!(route, Route::Cap(_)) {
+            return OverrunWait::Ready;
+        }
+        let (active_notify, _guard) = {
+            let mut map = crate::util::lock(&self.route_holds.map);
+            let Some(state) = map.get_mut(&route) else {
+                return OverrunWait::Ready;
+            };
+            if state.overrun_settling == 0 {
+                return OverrunWait::Ready;
+            }
+            state.waiters += 1;
+            (
+                Arc::clone(&state.active_notify),
+                WaiterGuard {
+                    holds: &self.route_holds,
+                    route,
+                },
+            )
+        };
+
+        loop {
+            let mut active_notified = std::pin::pin!(active_notify.notified());
+            active_notified.as_mut().enable();
+
+            match catch_unwind(AssertUnwindSafe(|| cancel.cancelled())) {
+                Ok(true) => return OverrunWait::Cancelled,
+                Ok(false) => {}
+                Err(p) => return OverrunWait::CancelPanicked(p),
+            }
+
+            {
+                let map = crate::util::lock(&self.route_holds.map);
+                let still_settling = map
+                    .get(&route)
+                    .is_some_and(|state| state.overrun_settling > 0);
+                if !still_settling {
+                    return OverrunWait::Ready;
+                }
+            }
+
+            active_notified.await;
+        }
+    }
+
     /// Marks an in-flight `engine.reserve` attempt on `route` before the RPC begins and snapshots
     /// this route's current `last_release_seq`. Keeping the returned [`RouteHold`] inside
     /// `CloseGuard` pins the route state across the RPC so concurrent releases are never lost to
@@ -640,9 +791,12 @@ impl Hub {
         let route = refused_hold.route;
         let pending_id = match std::mem::replace(&mut refused_hold.phase, HoldPhase::Released) {
             HoldPhase::Pending { id } => Some(id),
-            HoldPhase::Active { micro_usd } => {
+            HoldPhase::Active {
+                micro_usd,
+                overrun_settling,
+            } => {
                 tracing::error!(?route, "wait_for_room received an Active hold instead of Pending");
-                refused_hold.release_active(micro_usd, false);
+                refused_hold.release_active(micro_usd, overrun_settling, false);
                 None
             }
             HoldPhase::Released => None,
@@ -1212,5 +1366,83 @@ mod tests {
             matches!(outcome, WaitOutcome::Exhausted),
             "expected WaitOutcome::Exhausted when causal pending resolved"
         );
+    }
+
+    #[tokio::test]
+    async fn overrun_settling_waits_for_finish_or_clear_and_cleans_up_on_drop() {
+        let hub = test_hub();
+        let route = Route::Cap(MeterId::mint());
+        let usd_100 = match Usd::from_micro_usd(100) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+
+        // Fast path: returns Ready immediately when no overrun settle is in flight (and for ambient).
+        assert!(matches!(
+            hub.wait_for_overrun_settle(route, &CancelCheck::never()).await,
+            OverrunWait::Ready
+        ));
+        assert!(matches!(
+            hub.wait_for_overrun_settle(test_route("ambient-overrun"), &CancelCheck::never()).await,
+            OverrunWait::Ready
+        ));
+
+        // 1. Waiter blocks while overrun_settling is active and wakes on finish().
+        let (p1, _) = hub.begin_pending_reserve(route, usd_100);
+        let mut a1 = p1.promote_to_active(usd_100);
+        a1.mark_overrun_settling();
+
+        let hub_w1 = hub.clone();
+        let mut w1 = tokio::spawn(async move {
+            hub_w1.wait_for_overrun_settle(route, &CancelCheck::never()).await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut w1).await.is_err(),
+            "waiter must park while inline overrun settle is in flight"
+        );
+        a1.finish(CloseOutcome::MayHaveFreed);
+        let res1 = match tokio::time::timeout(Duration::from_secs(2), w1).await {
+            Ok(Ok(out)) => out,
+            other => panic!("waiter must wake on finish: {other:?}"),
+        };
+        assert!(matches!(res1, OverrunWait::Ready));
+        assert!(crate::util::lock(&hub.route_holds.map).is_empty());
+
+        // 2. clear_overrun_settling() (used on ledger-down outbox handoff) wakes waiter while
+        //    the Active hold itself remains tracked for the outbox retry.
+        let (p2, _) = hub.begin_pending_reserve(route, usd_100);
+        let mut a2 = p2.promote_to_active(usd_100);
+        a2.mark_overrun_settling();
+        let hub_w2 = hub.clone();
+        let w2 = tokio::spawn(async move {
+            hub_w2.wait_for_overrun_settle(route, &CancelCheck::never()).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        a2.clear_overrun_settling();
+        let res2 = match tokio::time::timeout(Duration::from_secs(2), w2).await {
+            Ok(Ok(out)) => out,
+            other => panic!("waiter must wake on clear_overrun_settling: {other:?}"),
+        };
+        assert!(matches!(res2, OverrunWait::Ready));
+        assert_eq!(hub.route_holds_len(), 1, "active hold stays pinned until outbox finishes");
+        drop(a2);
+        assert!(crate::util::lock(&hub.route_holds.map).is_empty());
+
+        // 3. Dropping an overrun-settling hold (e.g. task abort) also wakes waiters and prunes state.
+        let (p3, _) = hub.begin_pending_reserve(route, usd_100);
+        let mut a3 = p3.promote_to_active(usd_100);
+        a3.mark_overrun_settling();
+        let hub_w3 = hub.clone();
+        let w3 = tokio::spawn(async move {
+            hub_w3.wait_for_overrun_settle(route, &CancelCheck::never()).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(a3);
+        let res3 = match tokio::time::timeout(Duration::from_secs(2), w3).await {
+            Ok(Ok(out)) => out,
+            other => panic!("waiter must wake on Drop: {other:?}"),
+        };
+        assert!(matches!(res3, OverrunWait::Ready));
+        assert!(crate::util::lock(&hub.route_holds.map).is_empty());
     }
 }
