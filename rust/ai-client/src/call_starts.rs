@@ -181,11 +181,9 @@ impl CallStarts {
                     Poll::Ready(Step::Closed)
                 } else if any_paused {
                     Poll::Ready(Step::Wait)
-                } else if rxs.len() > 1
-                    && rxs[..rxs.len() - 1]
-                        .iter()
-                        .any(|rx| rx.has_changed().unwrap_or(true))
-                {
+                } else if rxs.split_last().is_some_and(|(_, earlier)| {
+                    earlier.iter().any(|rx| rx.has_changed().unwrap_or(true))
+                }) {
                     // An earlier level changed while we were scanning ancestors; retry so we only
                     // admit when every level in the chain was simultaneously `Open`.
                     Poll::Ready(Step::Retry)
@@ -222,7 +220,9 @@ async fn wait_any_changed<C: Future<Output = ()>>(
     cancel: C,
 ) -> bool {
     let mut cancel = std::pin::pin!(cancel);
-    let mut futs: Vec<Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send + '_>>> =
+    type ChangedFut<'a> =
+        Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send + 'a>>;
+    let mut futs: Vec<ChangedFut<'_>> =
         rxs.iter_mut().map(|rx| Box::pin(rx.changed()) as _).collect();
     std::future::poll_fn(|cx| {
         if cancel.as_mut().poll(cx).is_ready() {
