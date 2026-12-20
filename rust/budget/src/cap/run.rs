@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use super::{Capped, Spent};
 use crate::authority::Authority;
 use crate::config::CancelCheck;
-use crate::engine::{Engine, PendingClose, Route, SealedRead};
+use crate::engine::{Engine, Route, SealedRead};
 use crate::errors::{AllowanceError, CapError, Exhausted, LedgerFault, NestError, WorkError};
 use crate::hub::{CapCount, Hub};
 use crate::ids::{AllowanceId, AllowanceKey, MeterId, Payer, WorkKey};
@@ -166,6 +166,14 @@ impl Work {
         use crate::engine::{Attempt, Reserve, ReserveError, Ticket, Weighed};
         use crate::reads::Charge;
         let hold = crate::Hold::purchase(ceiling);
+        let _ = self
+            .hub
+            .wait_for_overrun_settle(
+                Route::Cap(self.meter),
+                &self.counts,
+                &CancelCheck::never(),
+            )
+            .await;
         let outcome = self.engine.reserve(id, hold, &Route::Cap(self.meter), &Attempt::new(), Weighed::AtTheLimit, Some(&self.authority)).await.map_err(|error| match error {
             ReserveError::Misuse(reason) => PurchaseError::Misuse(reason),
             ReserveError::Ledger(fault) => PurchaseError::Ledger(fault),
@@ -188,7 +196,7 @@ impl Work {
         authority: Authority,
         mut counts: Vec<Arc<CapCount>>,
     ) -> Work {
-        let own = Arc::new(CapCount::default());
+        let own = Arc::new(CapCount::for_meter(meter));
         counts.push(own.clone());
         Work {
             engine,
@@ -349,7 +357,7 @@ async fn run_capped<R, Fut>(
 where
     Fut: Future<Output = R> + Send,
 {
-    let count = Arc::new(CapCount::default());
+    let count = Arc::new(CapCount::for_meter(meter));
     let mut counts = from.above;
     counts.push(count.clone());
     let own = Arc::new(AtomicBool::new(false));
@@ -385,11 +393,16 @@ where
         Ok(SealedRead::Sum(sum)) => Spent::Sealed(sum),
         // Sealed, and nothing to retry: the figure itself is what cannot be said.
         Ok(SealedRead::Unsayable(fault)) => Spent::Unread { fault },
+        Err(fault) if fault.is_bug() => {
+            tracing::error!(
+                meter = %meter.uuid(),
+                ?fault,
+                "seal answered with a bug fault; stopped, never retried, the sweep seals the meter"
+            );
+            Spent::Unread { fault }
+        }
         Err(fault) => {
-            if hub
-                .submit(engine.clone(), PendingClose::Seal { meter })
-                .is_err()
-            {
+            if hub.submit_seal(engine.clone(), meter).is_err() {
                 tracing::error!(
                     meter = %meter.uuid(),
                     "outbox is gone: the cap stays open for the sweep"

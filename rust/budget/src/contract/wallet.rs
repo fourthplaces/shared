@@ -137,30 +137,6 @@ fn is_a_repeated_key(e: &WalletError) -> bool {
     )
 }
 
-// ---- authority for named-work checks ------------------------------------------------------------
-
-/// An authority that always passes, for checks that need `Allowance::work` without a real worker.
-fn suite_authority(fx: &Fixture) -> crate::authority::Authority {
-    match fx.kind() {
-        Kind::Fake => fx.fake().authority().0,
-        Kind::Pg => crate::pg::authority(std::sync::Arc::new(SuiteAuthority)),
-    }
-}
-
-#[cfg(feature = "pg")]
-struct SuiteAuthority;
-
-#[cfg(feature = "pg")]
-#[async_trait::async_trait]
-impl crate::pg::PurchaseAuthority for SuiteAuthority {
-    async fn check_in(
-        &self,
-        _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    ) -> Result<(), crate::errors::AuthorityFailed> {
-        Ok(())
-    }
-}
-
 // ---- C87 ----------------------------------------------------------------------------------------
 
 /// C87: a wallet is opened once, takes money in once under a key, and says what it holds. Nobody declared the payer and a declared
@@ -803,7 +779,7 @@ async fn an_actual_cost_line_bills_past_its_set_aside_amount(fx: &Fixture) {
     let akey = AllowanceKey::named("c89-actual");
     let allowance = fx.cap_ledger.allocation(p, &akey, usd(100_000)).await.must();
     let wkey = WorkKey::from(Uuid::new_v4());
-    let work = allowance.work(&wkey, suite_authority(fx)).await.must();
+    let work = allowance.work(&wkey, fx.suite_authority()).await.must();
     let spend = work.spend();
 
     fx.flush().await;

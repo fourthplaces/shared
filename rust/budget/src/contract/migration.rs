@@ -276,7 +276,7 @@ async fn a_database_with_money_in_it_takes_the_next_step_and_keeps_every_row(fx:
         Route::Cap(meter),
         CancelCheck::never(),
         ledger.hub(),
-        vec![Arc::new(CapCount::default())],
+        vec![Arc::new(CapCount::for_meter(meter))],
         Admit::Plain,
     );
     let ran = count();

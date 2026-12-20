@@ -381,8 +381,28 @@ impl Engine for PgCore {
     async fn should_wind_down(&self, meter: MeterId) -> Result<bool, LedgerFault> {
         let g = |e: sqlx::Error| fault_of(e, Table::Allowance);
         let mut conn = self.acquire().await?;
+        // Committed spend = `spent_micro_usd` minus ONLY open in-flight holds (`charge IS NULL`),
+        // so transient reservation spikes never trip an irreversible wind-down while permanent
+        // closed `Unknown` charges remain counted toward the soft target (Rule U).
+        // The CASE fast-paths avoid scanning `budget.reservation` whenever the allowance is hard,
+        // total spend is still below target, or settled spend alone already meets target; in the
+        // remaining window, the join uses `meter_allowance_idx` + `reservation_meter_open_idx`
+        // (`WHERE charge IS NULL`), scanning only currently open holds.
         let row: Option<(bool,)> = sqlx::query_as(
-            "SELECT a.is_soft AND a.spent_micro_usd >= c.max_micro_usd
+            "SELECT CASE
+                        WHEN NOT a.is_soft THEN FALSE
+                        WHEN a.spent_micro_usd < c.max_micro_usd THEN FALSE
+                        WHEN (a.spent_micro_usd - a.unconfirmed_micro_usd) >= c.max_micro_usd THEN TRUE
+                        ELSE (
+                            a.spent_micro_usd - COALESCE((
+                                SELECT SUM(r.held_micro_usd)
+                                  FROM budget.meter am
+                                  JOIN budget.reservation r
+                                    ON r.meter = am.meter AND r.charge IS NULL
+                                 WHERE am.allowance = a.allowance
+                            ), 0::numeric)
+                        ) >= c.max_micro_usd
+                    END
                FROM budget.allowance a
                JOIN budget.meter m ON m.allowance = a.allowance
                JOIN budget.allowance_cap c ON c.allowance = a.allowance

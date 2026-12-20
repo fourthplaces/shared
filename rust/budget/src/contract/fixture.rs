@@ -340,7 +340,7 @@ impl Fixture {
             Route::Cap(meter),
             CancelCheck::never(),
             self.hub.clone(),
-            vec![Arc::new(CapCount::default())],
+            vec![Arc::new(CapCount::for_meter(meter))],
             Admit::Plain,
         )
     }
@@ -359,6 +359,27 @@ impl Fixture {
     ) -> Result<Allowance, AllowanceError> {
         let id = self.engine.open_allowance(payer, akey, cap).await?;
         Ok(Allowance::new(self.engine.clone(), self.hub.clone(), id))
+    }
+
+    /// A soft-allocation `Allowance` handle over the scripted engine, so faults can be injected
+    /// into its reserves, settles, voids, opens and seals on both Fake and Postgres.
+    pub(super) async fn allocation(
+        &self,
+        payer: Payer,
+        akey: &AllowanceKey,
+        amount: Usd,
+    ) -> Result<Allowance, AllowanceError> {
+        let id = self.engine.open_allocation(payer, akey, amount).await?;
+        Ok(Allowance::new(self.engine.clone(), self.hub.clone(), id))
+    }
+
+    /// An authority that always passes, for checks that need `Allowance::work` without a real
+    /// worker.
+    pub(super) fn suite_authority(&self) -> crate::authority::Authority {
+        match self.kind {
+            Kind::Fake => self.fake().authority().0,
+            Kind::Pg => crate::pg::authority(Arc::new(SuiteAuthority)),
+        }
     }
 
     /// A new unit of money: a fresh capped payer (Unmetered day), its allowance and one root cap.
@@ -633,6 +654,18 @@ async fn pg_laws(fx: &Fixture) {
                 .map(|r| r.get::<String, _>(0))
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+struct SuiteAuthority;
+
+#[async_trait]
+impl crate::pg::PurchaseAuthority for SuiteAuthority {
+    async fn check_in(
+        &self,
+        _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), crate::errors::AuthorityFailed> {
+        Ok(())
     }
 }
 

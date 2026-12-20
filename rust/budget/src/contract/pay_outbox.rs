@@ -113,18 +113,18 @@ pub(super) async fn c41(fx: &Fixture) {
         0
     );
 
-    // a bug fault ends a settle or a void: logged, never retried, the row stays Held (counted at its
-    // hold) for the app's sweep. Two faults per item: the task's own attempt, then the outbox's first.
+    // a bug fault ends a settle or a void: logged, never retried (neither queued to the outbox on
+    // an inline bug, nor retried by the outbox when a queued retry meets one), and the row stays
+    // Held (counted at its hold) for the app's sweep.
     let bug = || LedgerFault::Bug {
         sqlstate: crate::errors::Sqlstate::Code(*b"40P01"),
         table: None,
     };
-    for _ in 0..2 {
-        fx.st.push(Script::FailNext {
-            op: Op::Settle,
-            fault: bug(),
-        });
-    }
+    // 1. Inline bug fault on settle: stopped immediately without queuing to the outbox.
+    fx.st.push(Script::FailNext {
+        op: Op::Settle,
+        fault: bug(),
+    });
     let b = spend
         .pay(price(100), ok_with(CallCost::stated(usd(12)), &n))
         .await
@@ -132,18 +132,40 @@ pub(super) async fn c41(fx: &Fixture) {
     fx.hub
         .flush(Duration::from_secs(10))
         .await
-        .must_with("a bug-faulted settle ends, never retried");
+        .must_with("an inline bug-faulted settle ends, never retried");
+    assert_eq!(fx.st.remaining_scripts(), 0);
     assert!(
         matches!(charge(fx, b.paid_ref.id()).await, Charge::Held(_)),
-        "a settle that met a bug fault was retried until it closed"
+        "a settle that met an inline bug fault was retried until it closed"
     );
+    // 2. Transient inline settle fault -> outbox meets a bug fault: outbox stops, never retries.
+    fx.st.push(Script::FailNext {
+        op: Op::Settle,
+        fault: FAKE_FAULT,
+    });
+    fx.st.push(Script::FailNext {
+        op: Op::Settle,
+        fault: bug(),
+    });
+    let b2 = spend
+        .pay(price(100), ok_with(CallCost::stated(usd(12)), &n))
+        .await
+        .must();
+    fx.hub
+        .flush(Duration::from_secs(10))
+        .await
+        .must_with("an outbox bug-faulted settle ends, never retried");
+    assert_eq!(fx.st.remaining_scripts(), 0);
+    assert!(
+        matches!(charge(fx, b2.paid_ref.id()).await, Charge::Held(_)),
+        "a settle that met an outbox bug fault was retried until it closed"
+    );
+    // 3. Inline bug fault on void: stopped immediately without queuing to the outbox.
     let void_p = fx.ambient_payer(DayCap::Unmetered).await;
-    for _ in 0..2 {
-        fx.st.push(Script::FailNext {
-            op: Op::Void,
-            fault: bug(),
-        });
-    }
+    fx.st.push(Script::FailNext {
+        op: Op::Void,
+        fault: bug(),
+    });
     let e = fx
         .ambient_spend(void_p, CancelCheck::from_fn(|| true))
         .pay(price(100), ok_with(CallCost::free(), &n))
@@ -153,7 +175,28 @@ pub(super) async fn c41(fx: &Fixture) {
     fx.hub
         .flush(Duration::from_secs(10))
         .await
-        .must_with("a bug-faulted void ends, never retried");
+        .must_with("an inline bug-faulted void ends, never retried");
+    assert_eq!(fx.st.remaining_scripts(), 0);
+    // 4. Transient inline void fault -> outbox meets a bug fault: outbox stops, never retries.
+    fx.st.push(Script::FailNext {
+        op: Op::Void,
+        fault: FAKE_FAULT,
+    });
+    fx.st.push(Script::FailNext {
+        op: Op::Void,
+        fault: bug(),
+    });
+    let e = fx
+        .ambient_spend(void_p, CancelCheck::from_fn(|| true))
+        .pay(price(100), ok_with(CallCost::free(), &n))
+        .await
+        .must_err();
+    assert!(matches!(e, PayError::Stopped(Stopped::Cancelled)));
+    fx.hub
+        .flush(Duration::from_secs(10))
+        .await
+        .must_with("an outbox bug-faulted void ends, never retried");
+    assert_eq!(fx.st.remaining_scripts(), 0);
     assert_eq!(
         fx.ledger
             .spend(Scope::PayerDay {
@@ -164,7 +207,7 @@ pub(super) async fn c41(fx: &Fixture) {
             .must()
             .parts()
             .held_calls,
-        1,
+        2,
         "a void that met a bug fault was retried until it closed"
     );
 
@@ -175,13 +218,13 @@ pub(super) async fn c41(fx: &Fixture) {
         ticket: r.ticket.clone(),
         actual: stated(41),
     };
-    assert!(fx.hub.submit(fx.engine(), conflicting).is_ok());
+    assert!(fx.hub.submit_for_test(fx.engine(), conflicting).is_ok());
     let ghost = crate::engine::Ticket {
         paid_ref: crate::ids::PaidRef::new(new_key()),
     };
     assert!(fx
         .hub
-        .submit(
+        .submit_for_test(
             fx.engine(),
             PendingClose::Settle {
                 ticket: ghost,
@@ -500,25 +543,27 @@ async fn seal_is_resubmitted(fx: &Fixture) {
 }
 
 /// A seal that meets a bug fault is logged and NOT retried (budget-detail (21)); the meter stays
-/// open, so the key reads `KeyInUse` until the app's sweep seals it. Two faults: the end's own
-/// seal, then the outbox's first attempt.
+/// open, so the key reads `KeyInUse` until the app's sweep seals it. Verifies both:
+/// (1) inline bug fault -> stopped immediately without queuing to the outbox;
+/// (2) transient inline fault -> queued to outbox -> outbox meets a bug fault -> outbox stops.
 async fn seal_bug_is_not_retried(fx: &Fixture) {
     let payer = fx.capped_payer(DayCap::Unmetered).await;
     let akey = crate::fakes::test_allowance_key();
     let allowance = fx.allowance(payer, &akey, usd(1_000_000)).await.must();
-    let key = WorkKey::from(uuid::Uuid::new_v4());
-    for _ in 0..2 {
-        fx.st.push(Script::FailNext {
-            op: Op::Seal,
-            fault: LedgerFault::Bug {
-                sqlstate: crate::errors::Sqlstate::Code(*b"40P01"),
-                table: None,
-            },
-        });
-    }
+    let bug = || LedgerFault::Bug {
+        sqlstate: crate::errors::Sqlstate::Code(*b"40P01"),
+        table: None,
+    };
+
+    // (1) Inline bug fault: never queued to outbox, never retried.
+    let key_inline = WorkKey::from(uuid::Uuid::new_v4());
+    fx.st.push(Script::FailNext {
+        op: Op::Seal,
+        fault: bug(),
+    });
     let n = count();
     let report = allowance
-        .with_work(&key, async |spend| {
+        .with_work(&key_inline, async |spend| {
             spend
                 .pay(price(100), ok_with(CallCost::stated(usd(7)), &n))
                 .await
@@ -526,15 +571,60 @@ async fn seal_bug_is_not_retried(fx: &Fixture) {
         })
         .await
         .must();
-    assert!(matches!(report.cap_spent, Spent::Unread { .. }), "{:?}", report.cap_spent);
+    assert!(
+        matches!(report.cap_spent, Spent::Unread { fault: LedgerFault::Bug { .. } }),
+        "{:?}",
+        report.cap_spent
+    );
+    assert_eq!(
+        fx.hub.pending().seals,
+        0,
+        "an inline bug-faulted seal must not be queued to the outbox"
+    );
     fx.hub
         .flush(Duration::from_secs(10))
         .await
-        .must_with("a bug-faulted seal ends, never retried");
+        .must_with("an inline bug-faulted seal ends, never retried");
+    assert_eq!(fx.st.remaining_scripts(), 0);
     assert_eq!(
-        allowance.with_work(&key, async |_spend| {}).await.must_err(),
+        allowance.with_work(&key_inline, async |_spend| {}).await.must_err(),
         CapError::KeyInUse,
-        "a seal that met a bug fault was retried until it landed"
+        "a seal that met an inline bug fault was retried until it landed"
+    );
+
+    // (2) Transient inline fault -> outbox meets a bug fault: outbox stops, never retries.
+    let key_outbox = WorkKey::from(uuid::Uuid::new_v4());
+    fx.st.push(Script::FailNext {
+        op: Op::Seal,
+        fault: FAKE_FAULT,
+    });
+    fx.st.push(Script::FailNext {
+        op: Op::Seal,
+        fault: bug(),
+    });
+    let report2 = allowance
+        .with_work(&key_outbox, async |spend| {
+            spend
+                .pay(price(100), ok_with(CallCost::stated(usd(7)), &n))
+                .await
+                .map(|b| b.paid_ref)
+        })
+        .await
+        .must();
+    assert!(
+        matches!(report2.cap_spent, Spent::Unread { ref fault } if *fault == FAKE_FAULT),
+        "{:?}",
+        report2.cap_spent
+    );
+    fx.hub
+        .flush(Duration::from_secs(10))
+        .await
+        .must_with("an outbox bug-faulted seal ends, never retried");
+    assert_eq!(fx.st.remaining_scripts(), 0);
+    assert_eq!(
+        allowance.with_work(&key_outbox, async |_spend| {}).await.must_err(),
+        CapError::KeyInUse,
+        "a seal that met an outbox bug fault was retried until it landed"
     );
 }
 

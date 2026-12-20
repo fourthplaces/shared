@@ -289,8 +289,9 @@ pub(crate) trait Engine: Send + Sync + 'static {
         amount: Usd,
     ) -> Result<AllowanceId, AllowanceError>;
 
-    /// ONE read: `true` when the meter's allowance is a soft allocation and its admission-counted
-    /// total (held + settled) has reached the opening amount. `false` for a hard allowance.
+    /// ONE read: `true` when the meter's allowance is a soft allocation and its committed spend
+    /// (settled charges plus closed `Unknown` bounds per Rule U, excluding open holds with
+    /// `charge IS NULL`) has reached the opening amount. `false` for a hard allowance.
     /// A meter the ledger does not know is a fault.
     async fn should_wind_down(&self, meter: MeterId) -> Result<bool, LedgerFault>;
 
