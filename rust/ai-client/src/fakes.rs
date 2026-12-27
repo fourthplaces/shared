@@ -25,7 +25,7 @@ use crate::chat::{ChatPrompt, History, HistoryFailed, Message};
 use crate::check::{Check, Choices};
 use crate::client::AiClient;
 use crate::http::{AuthedHttp, Http, NoReply};
-use crate::models::{Embedding, Model, LUNA};
+use crate::models::{Embedding, Model, Vendor, LUNA};
 use crate::money::Bill;
 use crate::prompt::Prompt;
 use crate::transcribe::{Transcriber, Transcript};
@@ -411,7 +411,11 @@ struct ScriptedWriter {
 
 #[async_trait]
 impl Writer for ScriptedWriter {
-    fn ready(&self) -> Result<(), crate::answer::OurSide> {
+    fn vendor_for(&self, _model: &Model) -> Vendor {
+        Vendor::OpenRouter
+    }
+
+    fn ready_for(&self, _model: &Model) -> Result<(), crate::answer::OurSide> {
         Ok(())
     }
 
@@ -419,7 +423,7 @@ impl Writer for ScriptedWriter {
         openrouter::encode(call)
     }
 
-    async fn send(&self, body: Vec<u8>, input: Option<Arc<Value>>) -> Result<WriteReply, RequestFailed> {
+    async fn send(&self, _model: Model, body: Vec<u8>, input: Option<Arc<Value>>) -> Result<WriteReply, RequestFailed> {
         let Ok(request) = serde_json::from_slice::<Value>(&body) else { panic!("scripted writer: the request is not JSON") };
         let Some(slug) = request.get("model").and_then(Value::as_str).map(str::to_owned) else { panic!("scripted writer: the request names no model") };
         // The name `encode` wrote into `response_format`, which is the vendor's own field for it.
@@ -483,7 +487,11 @@ struct ScriptedEmbedder {
 
 #[async_trait]
 impl Embedder for ScriptedEmbedder {
-    fn ready(&self) -> Result<(), crate::answer::OurSide> {
+    fn vendor_for(&self, _model: &Model) -> Vendor {
+        Vendor::OpenRouter
+    }
+
+    fn ready_for(&self, _model: &Model) -> Result<(), crate::answer::OurSide> {
         Ok(())
     }
 
@@ -491,7 +499,7 @@ impl Embedder for ScriptedEmbedder {
         openrouter::encode_embed(call)
     }
 
-    async fn send(&self, body: Vec<u8>) -> Result<EmbedReply, RequestFailed> {
+    async fn send(&self, _model: Model, body: Vec<u8>) -> Result<EmbedReply, RequestFailed> {
         let texts: Option<Vec<String>> = match serde_json::from_slice::<Value>(&body) {
             Ok(request) => request.get("input").and_then(Value::as_array).map(|inputs| inputs.iter().filter_map(|text| text.as_str().map(str::to_owned)).collect()),
             Err(_) => None,

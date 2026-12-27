@@ -159,7 +159,7 @@ where
     ctx.watch.started(1);
     // The list is one job, so the time limit and the telemetry label are the lead model's; every transcriber const
     // carries the same limit.
-    let made = attempt(ctx, Spec { model: *lead, give_up: lead.give_up(), hold, operation: "transcribe", asked: None, answerer: None, request: 1 }, move || async move {
+    let made = attempt(ctx, Spec { vendor: lead.vendor(), model: *lead, give_up: lead.give_up(), hold, operation: "transcribe", asked: None, answerer: None, request: 1 }, move || async move {
         hearer.send(http, models, body, at_most).await
     })
     .await;

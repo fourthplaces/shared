@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use clock::{Clock, Stopwatch};
 
+use crate::models::Vendor;
+
 const SHUT_FOR: Duration = Duration::from_secs(300);
 
 /// A stopwatch and never a wall time: the window is a duration, and a machine that steps its clock must not
@@ -35,12 +37,42 @@ impl Window {
 
 pub(crate) struct Windows {
     pub(crate) openrouter: Window,
+    pub(crate) openai: Window,
+    pub(crate) anthropic: Window,
     pub(crate) typesafe: Window,
     pub(crate) assemblyai: Window,
 }
 
 impl Windows {
     pub(crate) fn new() -> Windows {
-        Windows { openrouter: Window::new(), typesafe: Window::new(), assemblyai: Window::new() }
+        Windows {
+            openrouter: Window::new(),
+            openai: Window::new(),
+            anthropic: Window::new(),
+            typesafe: Window::new(),
+            assemblyai: Window::new(),
+        }
+    }
+
+    pub(crate) fn is_shut(&self, vendor: Vendor) -> bool {
+        match vendor {
+            Vendor::OpenRouter => self.openrouter.is_shut(),
+            Vendor::OpenAi => self.openai.is_shut(),
+            Vendor::Anthropic => self.anthropic.is_shut(),
+            Vendor::TypeSafe => self.typesafe.is_shut(),
+            Vendor::AssemblyAi => self.assemblyai.is_shut(),
+            Vendor::Fixed => false,
+        }
+    }
+
+    pub(crate) fn shut(&self, vendor: Vendor, clock: &Clock) {
+        match vendor {
+            Vendor::OpenRouter => self.openrouter.shut(clock),
+            Vendor::OpenAi => self.openai.shut(clock),
+            Vendor::Anthropic => self.anthropic.shut(clock),
+            Vendor::TypeSafe => self.typesafe.shut(clock),
+            Vendor::AssemblyAi => self.assemblyai.shut(clock),
+            Vendor::Fixed => {}
+        }
     }
 }

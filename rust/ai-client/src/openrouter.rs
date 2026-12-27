@@ -12,12 +12,12 @@ use serde_json::{json, Map, Value};
 use crate::answer::OurSide;
 use crate::http::{self, Http, NoReply};
 use crate::layout;
+use crate::models::{Model, Vendor};
 use crate::money::{dollars_to_micro, Bill};
 use crate::chat::Turn;
 use crate::vendor::{Called, EmbedCall, EmbedReply, Embedder, Ending, Finish, RequestFailed, Usage, WriteCall, WriteReply, Writer};
 
-const URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-const EMBEDDINGS_URL: &str = "https://openrouter.ai/api/v1/embeddings";
+const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// The name the file part carries. The vendor reads a file by its type; the name is a label and names nothing about the page.
 const PAGE_FILENAME: &str = "page.pdf";
@@ -55,6 +55,7 @@ struct Transport {
 
 pub(crate) struct OpenRouter {
     setup: Result<Transport, OurSide>,
+    base_url: String,
 }
 
 impl OpenRouter {
@@ -66,13 +67,34 @@ impl OpenRouter {
             (Http::Ready(_), None) => Err(OurSide::NO_WRITER_KEY),
             (Http::Broken, _) => Err(OurSide::NO_HTTP_CLIENT),
         };
-        OpenRouter { setup }
+        OpenRouter {
+            setup,
+            base_url: DEFAULT_BASE_URL.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, base_url: impl Into<String>) -> OpenRouter {
+        self.base_url = base_url.into().trim_end_matches('/').to_owned();
+        self
+    }
+
+    fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
+
+    fn embeddings_url(&self) -> String {
+        format!("{}/embeddings", self.base_url)
     }
 }
 
 #[async_trait]
 impl Writer for OpenRouter {
-    fn ready(&self) -> Result<(), OurSide> {
+    fn vendor_for(&self, _model: &Model) -> Vendor {
+        Vendor::OpenRouter
+    }
+
+    fn ready_for(&self, _model: &Model) -> Result<(), OurSide> {
         match &self.setup {
             Ok(_) => Ok(()),
             Err(why) => Err(*why),
@@ -83,14 +105,18 @@ impl Writer for OpenRouter {
         encode(call)
     }
 
-    async fn send(&self, body: Vec<u8>, _input: Option<Arc<Value>>) -> Result<WriteReply, RequestFailed> {
+    async fn send(&self, _model: Model, body: Vec<u8>, _input: Option<Arc<Value>>) -> Result<WriteReply, RequestFailed> {
         self.exchange(body).await.map_err(failed)
     }
 }
 
 #[async_trait]
 impl Embedder for OpenRouter {
-    fn ready(&self) -> Result<(), OurSide> {
+    fn vendor_for(&self, _model: &Model) -> Vendor {
+        Vendor::OpenRouter
+    }
+
+    fn ready_for(&self, _model: &Model) -> Result<(), OurSide> {
         match &self.setup {
             Ok(_) => Ok(()),
             Err(why) => Err(*why),
@@ -101,7 +127,7 @@ impl Embedder for OpenRouter {
         encode_embed(call)
     }
 
-    async fn send(&self, body: Vec<u8>) -> Result<EmbedReply, RequestFailed> {
+    async fn send(&self, _model: Model, body: Vec<u8>) -> Result<EmbedReply, RequestFailed> {
         self.exchange_embed(body).await.map_err(failed)
     }
 }
@@ -112,7 +138,8 @@ impl OpenRouter {
             Ok(t) => t,
             Err(why) => return Err(Fault::NotSent(*why)),
         };
-        let (code, bytes) = http::post(&transport.client, EMBEDDINGS_URL, &transport.auth, body).await?;
+        let url = self.embeddings_url();
+        let (code, bytes) = http::post(&transport.client, &url, &transport.auth, body).await?;
         if (200..300).contains(&code) {
             read_embed_reply(&bytes)
         } else {
@@ -127,7 +154,8 @@ impl OpenRouter {
             Ok(t) => t,
             Err(why) => return Err(Fault::NotSent(*why)),
         };
-        let (code, bytes) = http::post(&transport.client, URL, &transport.auth, body).await?;
+        let url = self.chat_url();
+        let (code, bytes) = http::post(&transport.client, &url, &transport.auth, body).await?;
         if (200..300).contains(&code) {
             read_reply(&bytes)
         } else {

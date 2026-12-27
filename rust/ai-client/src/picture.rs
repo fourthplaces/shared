@@ -27,6 +27,15 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
+    fn media_type(self) -> &'static str {
+        match self {
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Png => "image/png",
+            ImageFormat::Webp => "image/webp",
+            ImageFormat::Gif => "image/gif",
+        }
+    }
+
     fn data_url_prefix(self) -> &'static str {
         match self {
             ImageFormat::Jpeg => "data:image/jpeg;base64,",
@@ -67,6 +76,17 @@ impl Picture {
 
     pub(crate) fn is_pdf(&self) -> bool {
         matches!(self.kind, PictureKind::PdfPage)
+    }
+
+    pub(crate) fn media_type(&self) -> &'static str {
+        match self.kind {
+            PictureKind::PdfPage => "application/pdf",
+            PictureKind::Image(format) => format.media_type(),
+        }
+    }
+
+    pub(crate) fn base64_data(&self) -> String {
+        STANDARD.encode(&self.bytes)
     }
 
     fn data_url_prefix(&self) -> &'static str {

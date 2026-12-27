@@ -43,9 +43,10 @@ base64 = "0.22"
 
 [dev-dependencies]
 # What a contract test needs: a ledger that can be scripted, a clock that can be moved, and a runtime whose time can be paused.
+axum.workspace = true
 budget = { path = "../budget", default-features = false, features = ["fakes"] }
 clock = { workspace = true, features = ["testkit"]  }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "test-util"] }
 ai-client = { path = ".", features = ["fakes"] }
 # The recorder in tests/span_parent.rs: a registry that keeps every span's parent and number. The same two features trace-export uses, so no new package enters the lock file.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

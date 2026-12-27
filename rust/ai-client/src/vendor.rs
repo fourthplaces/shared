@@ -18,7 +18,7 @@ use crate::answer::OurSide;
 use crate::chat::Turn;
 use crate::check::ChoiceOption;
 use crate::http::AuthedHttp;
-use crate::models::Model;
+use crate::models::{Model, Vendor};
 use crate::money::Bill;
 use crate::picture::Picture;
 use crate::transcribe::Transcript;
@@ -173,12 +173,14 @@ impl Priced for WriteReply {
 
 #[async_trait]
 pub(crate) trait Writer: Send + Sync + 'static {
+    /// Which vendor door this writer will use for `model`.
+    fn vendor_for(&self, model: &Model) -> Vendor;
     /// Free. `Err` is fixed words: a key that cannot be sent is known before any hold, so nothing is booked.
-    fn ready(&self) -> Result<(), OurSide>;
+    fn ready_for(&self, model: &Model) -> Result<(), OurSide>;
     /// Free and pure: the bytes that would be sent, which is also what the hold is sized on.
     fn encode(&self, call: &WriteCall) -> Result<Vec<u8>, OurSide>;
     /// `WriteReply.served_as` is checked against the model's slug by the verb. `input` is the call's input as JSON, for the scripted vendor alone.
-    async fn send(&self, body: Vec<u8>, input: Option<Arc<Value>>) -> Result<WriteReply, RequestFailed>;
+    async fn send(&self, model: Model, body: Vec<u8>, input: Option<Arc<Value>>) -> Result<WriteReply, RequestFailed>;
 }
 
 /// One embedding request, before it is encoded for a vendor.
@@ -206,11 +208,13 @@ impl Priced for EmbedReply {
 
 #[async_trait]
 pub(crate) trait Embedder: Send + Sync + 'static {
+    /// Which vendor door this embedder will use for `model`.
+    fn vendor_for(&self, model: &Model) -> Vendor;
     /// Free. `Err` is fixed words: a key that cannot be sent is known before any hold, so nothing is booked.
-    fn ready(&self) -> Result<(), OurSide>;
+    fn ready_for(&self, model: &Model) -> Result<(), OurSide>;
     /// Free and pure: the bytes that would be sent, which is also what the hold is sized on.
     fn encode(&self, call: &EmbedCall) -> Result<Vec<u8>, OurSide>;
-    async fn send(&self, body: Vec<u8>) -> Result<EmbedReply, RequestFailed>;
+    async fn send(&self, model: Model, body: Vec<u8>) -> Result<EmbedReply, RequestFailed>;
 }
 
 /// One closed question for Jev.

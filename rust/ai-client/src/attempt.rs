@@ -22,7 +22,7 @@ use tracing::Instrument as _;
 
 use crate::call::{CallEvent, Watch};
 use crate::client::AiClient;
-use crate::models::{GiveUp, Model};
+use crate::models::{GiveUp, Model, Vendor};
 use crate::span;
 use crate::vendor::{Ending, Priced, RequestFailed};
 
@@ -78,6 +78,7 @@ pub(crate) enum Attempt<R> {
 }
 
 pub(crate) struct Spec {
+    pub(crate) vendor: Vendor,
     pub(crate) model: Model,
     /// The bound this attempt runs under: the model's own, or the prompt's when the prompt states one (`Prompt::give_up_after`).
     pub(crate) give_up: GiveUp,
@@ -130,6 +131,7 @@ where
     let call_span = span::call(&spec);
     let recorded = call_span.clone();
     let task = async move {
+        let vendor = spec.vendor;
         let model = spec.model;
         let give_up = spec.give_up;
         let bound = give_up.duration();
@@ -144,7 +146,7 @@ where
                     // `RequestFailed::cancelled()` settles `Unknown`, never `$0`.
                     tracing::info!(
                         name: "ai_client.cancelled_in_flight",
-                        vendor = model.vendor().label(),
+                        vendor = vendor.label(),
                         model = %model,
                         elapsed_ms = ms(watch.elapsed()),
                     );
@@ -163,7 +165,7 @@ where
                 Race::Finished(Err(_)) => {
                     tracing::warn!(
                         name: "ai_client.give_up",
-                        vendor = model.vendor().label(),
+                        vendor = vendor.label(),
                         model = %model,
                         give_up_ms = ms(bound),
                         measured_by = give_up.source(),
@@ -259,7 +261,7 @@ fn report(spec: &Spec, call_span: &tracing::Span, outcome: &'static str, abandon
     tracing::info!(
         name: "ai_client.attempt",
         operation = spec.operation,
-        vendor = spec.model.vendor().label(),
+        vendor = spec.vendor.label(),
         model = %spec.model,
         outcome,
         abandoned,
