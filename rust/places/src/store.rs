@@ -46,6 +46,17 @@ pub struct Place {
     pub areas: Vec<Area>,
 }
 
+impl Place {
+    /// Typed administrative level when this stored place itself IS an administrative area
+    /// (`City`, `District`, `Region`, or `Country`), independent of raw provider `kind` strings.
+    pub fn own_area_level(&self) -> Option<AreaLevel> {
+        self.areas
+            .iter()
+            .find(|a| a.feature_id == self.feature_id)
+            .map(|a| a.level)
+    }
+}
+
 /// Writes the areas of every candidate in `candidates` on the caller's transaction: one `known_area`
 /// row per distinct area and, for a candidate paired with `Some(place_id)` (it was accepted), the
 /// place's `place_area` row for each level.
@@ -98,6 +109,39 @@ pub(crate) async fn write_candidate_areas(
                     ));
                 }
             }
+        }
+    }
+
+    // Enforce single-canonical-provider per database on EVERY write path (`save`, `lookup`, and
+    // `migrate` backfill) under the caller's `area_membership_order` lock.
+    let mut batch_provider: Option<&str> = None;
+    for &(provider, _) in known.keys() {
+        match batch_provider {
+            None => batch_provider = Some(provider),
+            Some(first) if first == provider => {}
+            Some(first) => {
+                return Err(SaveFailed(sqlx::Error::Protocol(format!(
+                    "places single-provider invariant violated: batch mixes providers {first:?} and {provider:?}"
+                ))));
+            }
+        }
+    }
+    if let Some(provider) = batch_provider {
+        let other_provider: Option<String> = sqlx::query_scalar(
+            "SELECT provider FROM ( \
+                 (SELECT provider FROM places.known_area WHERE provider < $1 LIMIT 1) \
+                 UNION ALL \
+                 (SELECT provider FROM places.known_area WHERE provider > $1 LIMIT 1) \
+             ) _other LIMIT 1",
+        )
+        .bind(provider)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(SaveFailed)?;
+        if let Some(existing) = other_provider {
+            return Err(SaveFailed(sqlx::Error::Protocol(format!(
+                "places single-provider invariant violated: store holds known_area rows for {existing:?}, cannot write {provider:?}"
+            ))));
         }
     }
 

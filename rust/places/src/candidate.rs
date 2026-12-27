@@ -146,4 +146,15 @@ impl Candidate {
     pub fn areas(&self) -> &[Area] {
         &self.areas
     }
+
+    /// Typed administrative level when this candidate itself IS an administrative area
+    /// (`City`, `District`, `Region`, or `Country`), independent of raw provider `kind` strings.
+    /// Returns `None` for venues, street addresses, neighborhoods, postcodes, and other sub-city
+    /// or non-administrative features.
+    pub fn own_area_level(&self) -> Option<AreaLevel> {
+        self.areas
+            .iter()
+            .find(|a| a.feature_id == self.feature_id)
+            .map(|a| a.level)
+    }
 }

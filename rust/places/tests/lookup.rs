@@ -487,3 +487,83 @@ async fn concurrent_save_and_lookup_do_not_deadlock() {
         t.await.expect("join");
     }
 }
+
+/// Regression: a singleflight waiter blocked behind a parked leader must honor `spend.cancelled()`
+/// immediately instead of waiting for the leader's HTTP timeout.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn singleflight_waiter_honors_spend_cancellation() {
+    use places::LookupFailed;
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct Parked {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    async fn parked_handler(State(p): State<Parked>) -> impl axum::response::IntoResponse {
+        p.started.notify_one();
+        p.release.notified().await;
+        (StatusCode::OK, EMPTY_FC)
+    }
+
+    let pool = pg().await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = Router::new()
+        .route("/search/geocode/v6/forward", get(parked_handler))
+        .with_state(Parked {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    tokio::spawn(async move { drop(axum::serve(ln, app).await); });
+
+    let places = Places::with_lookup(
+        pool,
+        Config {
+            base_url: format!("http://{addr}"),
+            token: "fake".into(),
+        },
+    );
+    let key = format!("waiter-cancel-{}", Uuid::new_v4().simple());
+    let ledger = FakeLedger::open();
+
+    let p_leader = places.clone();
+    let k_leader = key.clone();
+    let s_leader = ledger.paying();
+    let leader_task = tokio::spawn(async move { p_leader.lookup(&k_leader, &s_leader).await });
+
+    // Wait until the leader owns the singleflight turn and is actively parked in HTTP.
+    started.notified().await;
+
+    let (waiter_spend, cancel) = ledger.paying().cancellable();
+    let p_waiter = places.clone();
+    let k_waiter = key.clone();
+    let waiter_task = tokio::spawn(async move { p_waiter.lookup(&k_waiter, &waiter_spend).await });
+
+    // Yield briefly so waiter enters Turn::Wait, then cancel it while the leader stays parked.
+    tokio::task::yield_now().await;
+    cancel.now();
+
+    let err = waiter_task
+        .await
+        .expect("waiter join")
+        .expect_err("cancelled waiter must fail immediately without waiting for leader");
+    assert!(
+        matches!(err, LookupFailed::BudgetStopped(budget::Stopped::Cancelled)),
+        "expected BudgetStopped(Cancelled), got {err:?}"
+    );
+
+    // Leader is unaffected and finishes cleanly once released.
+    release.notify_one();
+    let (candidates, paid) = leader_task
+        .await
+        .expect("leader join")
+        .expect("leader lookup succeeds")
+        .into_parts();
+    assert!(candidates.is_empty());
+    assert!(paid.is_some());
+}

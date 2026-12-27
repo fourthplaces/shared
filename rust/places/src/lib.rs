@@ -40,10 +40,11 @@ mod store;
 mod lookup;
 
 pub mod mapbox;
+pub mod pelias;
 
 pub use bbox::{
-    append_bbox_place_ids_to, append_place_is_fine_to, append_places_with_areas_to, BoundingBox,
-    InvalidBoundingBox, PlaceAreaRef, PlacePrecision,
+    append_bbox_place_ids_to, append_place_is_fine_to, append_place_own_area_level_to,
+    append_places_with_areas_to, BoundingBox, InvalidBoundingBox, PlaceAreaRef, PlacePrecision,
 };
 pub use error::{SaveFailed, GetFailed, MigrateFailed, LookupFailed, FindFailed, SeqReadFailed};
 pub use lookup::LookedUp;
@@ -65,12 +66,83 @@ pub async fn listen_for_changes_on(
 }
 
 /// Mapbox geocoding configuration for `Places::lookup`.
+#[derive(Clone)]
 pub struct Config {
     /// Base URL for the Mapbox API. Production: `https://api.mapbox.com`.
     /// Loopback replay: `http://localhost:PORT`. Never logged.
     pub base_url: String,
     /// Mapbox access token. Stripped from error messages and never logged.
     pub token: String,
+}
+
+/// Billing & authentication mode for [`PeliasConfig`]. Makes metered vs. unmetered deployments
+/// explicit so a hosted API key can never compile without an explicit per-call metered price.
+#[derive(Clone)]
+pub enum PeliasBilling {
+    /// Self-hosted or private deployment with `$0` marginal cost per lookup and no API key (still
+    /// honors `spend.cancelled()`).
+    Unmetered,
+    /// Metered hosted Pelias deployment (e.g. Geocode Earth) reserving `price` per cache miss.
+    Metered {
+        /// Optional API key stripped from cache keys and error messages.
+        api_key: Option<String>,
+        /// Per-call metered price reserved through `budget::Spend`.
+        price: budget::Price,
+    },
+}
+
+/// Pelias / Who's On First geocoding configuration (compatible with both self-hosted Pelias at
+/// `$0.0000`/call and managed Geocode Earth with permanent caching).
+#[derive(Clone)]
+pub struct PeliasConfig {
+    /// Base URL for the Pelias `/v1/search` API (e.g. `https://api.geocode.earth` or
+    /// `http://pelias:4000`). Never logged.
+    pub base_url: String,
+    /// Explicit billing and authentication mode (`Unmetered` vs `Metered`).
+    pub billing: PeliasBilling,
+}
+
+impl PeliasConfig {
+    /// Self-hosted Pelias deployment (`$0` marginal cost, no API key).
+    pub fn self_hosted(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            billing: PeliasBilling::Unmetered,
+        }
+    }
+
+    /// Managed Geocode Earth (Pelias) deployment with explicit metered per-call price.
+    pub fn geocode_earth(api_key: impl Into<String>, price: budget::Price) -> Self {
+        Self {
+            base_url: "https://api.geocode.earth".to_owned(),
+            billing: PeliasBilling::Metered {
+                api_key: Some(api_key.into()),
+                price,
+            },
+        }
+    }
+}
+
+/// Provider configuration accepted by [`Places::with_provider`].
+///
+/// Each database enforces one canonical geocoding provider in `places.known_area` so area names
+/// stay unambiguous under a single `(provider, feature_id)` hierarchy.
+#[derive(Clone)]
+pub enum ProviderConfig {
+    Mapbox(Config),
+    Pelias(PeliasConfig),
+}
+
+impl From<Config> for ProviderConfig {
+    fn from(cfg: Config) -> Self {
+        Self::Mapbox(cfg)
+    }
+}
+
+impl From<PeliasConfig> for ProviderConfig {
+    fn from(cfg: PeliasConfig) -> Self {
+        Self::Pelias(cfg)
+    }
 }
 
 /// Stores and retrieves shared geographic places.
@@ -82,15 +154,33 @@ pub struct Places {
 
 impl Places {
     /// Creates a `Places` that can store and retrieve places but cannot make geocode calls.
-    /// Use `Places::with_lookup` to also enable `lookup`.
+    /// Use `Places::with_lookup`, `Places::with_pelias`, or `Places::with_provider` to enable `lookup`.
     pub fn new(pool: PgPool) -> Self {
         Self { pool, lookup: None }
     }
 
     /// Creates a `Places` with Mapbox geocoding enabled.
     pub fn with_lookup(pool: PgPool, config: Config) -> Self {
-        let handle = lookup::LookupHandle::new(&pool, config.base_url, config.token);
+        let handle = lookup::LookupHandle::new_mapbox(&pool, config.base_url, config.token);
         Self { pool, lookup: Some(handle) }
+    }
+
+    /// Creates a `Places` with Pelias / Who's On First geocoding enabled.
+    pub fn with_pelias(pool: PgPool, config: PeliasConfig) -> Self {
+        let (api_key, price) = match config.billing {
+            PeliasBilling::Unmetered => (None, None),
+            PeliasBilling::Metered { api_key, price } => (api_key, Some(price)),
+        };
+        let handle = lookup::LookupHandle::new_pelias(&pool, config.base_url, api_key, price);
+        Self { pool, lookup: Some(handle) }
+    }
+
+    /// Creates a `Places` with the selected geocoding provider enabled.
+    pub fn with_provider(pool: PgPool, config: impl Into<ProviderConfig>) -> Self {
+        match config.into() {
+            ProviderConfig::Mapbox(cfg) => Self::with_lookup(pool, cfg),
+            ProviderConfig::Pelias(cfg) => Self::with_pelias(pool, cfg),
+        }
     }
 
     /// Creates schema `places` and its tables if they do not exist. Safe to call on every start and from concurrent processes.
@@ -207,7 +297,7 @@ impl Places {
 
             let mut cached = Vec::new();
             for (key, body) in cache_rows {
-                let candidates = mapbox::parse(&body)
+                let candidates = lookup::parse_cached_body(&key, &body)
                     .map_err(|error| MigrateFailed::CacheParse { key: key.clone(), error })?;
                 cached.extend(candidates);
             }
