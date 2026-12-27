@@ -103,7 +103,14 @@ fn decode_feature(f: Feature) -> Result<Candidate, ParseFailed> {
         return Err(ParseFailed::BlankLabel);
     }
 
-    let own_level = layer_to_level(&kind);
+    // Only Who's On First features own canonical administrative area identities; GeoNames/OSM
+    // features still inherit WOF ancestor areas from `decode_hierarchy` without creating duplicate
+    // same-name areas in `places.known_area`.
+    let own_level = if feature_id.starts_with("whosonfirst:") {
+        layer_to_level(&kind)
+    } else {
+        None
+    };
     let mut areas = decode_hierarchy(&f.properties, own_level);
     if let Some(level) = own_level {
         let own_label = if feature_name.is_empty() {
