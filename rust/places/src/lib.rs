@@ -76,15 +76,12 @@ pub struct Config {
 }
 
 /// Billing & authentication mode for [`PeliasConfig`]. Makes metered vs. unmetered deployments
-/// explicit so a hosted API key can never silently bypass budget accounting.
+/// explicit so a hosted API key can never compile without an explicit per-call metered price.
 #[derive(Clone)]
 pub enum PeliasBilling {
-    /// Self-hosted or private deployment with `$0` marginal cost per lookup (still honors
-    /// `spend.cancelled()`).
-    Unmetered {
-        /// Optional internal API key stripped from cache keys and error messages.
-        api_key: Option<String>,
-    },
+    /// Self-hosted or private deployment with `$0` marginal cost per lookup and no API key (still
+    /// honors `spend.cancelled()`).
+    Unmetered,
     /// Metered hosted Pelias deployment (e.g. Geocode Earth) reserving `price` per cache miss.
     Metered {
         /// Optional API key stripped from cache keys and error messages.
@@ -110,7 +107,7 @@ impl PeliasConfig {
     pub fn self_hosted(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            billing: PeliasBilling::Unmetered { api_key: None },
+            billing: PeliasBilling::Unmetered,
         }
     }
 
@@ -171,7 +168,7 @@ impl Places {
     /// Creates a `Places` with Pelias / Who's On First geocoding enabled.
     pub fn with_pelias(pool: PgPool, config: PeliasConfig) -> Self {
         let (api_key, price) = match config.billing {
-            PeliasBilling::Unmetered { api_key } => (api_key, None),
+            PeliasBilling::Unmetered => (None, None),
             PeliasBilling::Metered { api_key, price } => (api_key, Some(price)),
         };
         let handle = lookup::LookupHandle::new_pelias(&pool, config.base_url, api_key, price);

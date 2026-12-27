@@ -80,7 +80,17 @@ pub enum LookupFailed {
         message: String,
         paid_ref: Option<budget::PaidRef>,
     },
-    /// `Places` was not built with a Mapbox configuration; call `Places::with_lookup`.
+    /// The place store already holds areas from a different canonical provider (`existing`), so
+    /// writing `requested` is forbidden without an explicit migration. `paid_ref` is `Some` if the
+    /// conflict was detected only after a concurrent cross-process race paid for HTTP.
+    #[error("places provider conflict: store holds {existing:?}, cannot write {requested:?}")]
+    ProviderConflict {
+        existing: String,
+        requested: String,
+        paid_ref: Option<budget::PaidRef>,
+    },
+    /// `Places` was not built with a geocoder configuration; call `Places::with_lookup`,
+    /// `Places::with_pelias`, or `Places::with_provider`.
     #[error("lookup not configured")]
     NotConfigured,
 }
@@ -92,7 +102,8 @@ impl LookupFailed {
         match self {
             LookupFailed::Http { paid_ref, .. }
             | LookupFailed::Parse { paid_ref, .. }
-            | LookupFailed::Store { paid_ref, .. } => *paid_ref,
+            | LookupFailed::Store { paid_ref, .. }
+            | LookupFailed::ProviderConflict { paid_ref, .. } => *paid_ref,
             LookupFailed::EmptyQuery
             | LookupFailed::Configuration(_)
             | LookupFailed::OutOfBudget(_)

@@ -112,6 +112,39 @@ pub(crate) async fn write_candidate_areas(
         }
     }
 
+    // Enforce single-canonical-provider per database on EVERY write path (`save`, `lookup`, and
+    // `migrate` backfill) under the caller's `area_membership_order` lock.
+    let mut batch_provider: Option<&str> = None;
+    for &(provider, _) in known.keys() {
+        match batch_provider {
+            None => batch_provider = Some(provider),
+            Some(first) if first == provider => {}
+            Some(first) => {
+                return Err(SaveFailed(sqlx::Error::Protocol(format!(
+                    "places single-provider invariant violated: batch mixes providers {first:?} and {provider:?}"
+                ))));
+            }
+        }
+    }
+    if let Some(provider) = batch_provider {
+        let other_provider: Option<String> = sqlx::query_scalar(
+            "SELECT provider FROM ( \
+                 (SELECT provider FROM places.known_area WHERE provider < $1 LIMIT 1) \
+                 UNION ALL \
+                 (SELECT provider FROM places.known_area WHERE provider > $1 LIMIT 1) \
+             ) _other LIMIT 1",
+        )
+        .bind(provider)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(SaveFailed)?;
+        if let Some(existing) = other_provider {
+            return Err(SaveFailed(sqlx::Error::Protocol(format!(
+                "places single-provider invariant violated: store holds known_area rows for {existing:?}, cannot write {provider:?}"
+            ))));
+        }
+    }
+
     for ((provider, feature_id), (level, name, qualified)) in known {
         sqlx::query(
             "INSERT INTO places.known_area (provider, feature_id, level, name, qualified) \

@@ -154,27 +154,33 @@ fn layer_to_precision(layer: &str) -> PointPrecision {
 /// Maps a Pelias `layer` to the canonical `AreaLevel` for that feature's own identity.
 ///
 /// Only the four canonical Who's On First administrative tiers (`locality`, `county`, `region`,
-/// `country`/`dependency`) map to `AreaLevel` so distinct WOF tiers (such as `locality` vs
-/// `localadmin` or `region` vs `macroregion`) never collide under one level and make area names
-/// ambiguous within a single provider.
+/// `country`) map to `AreaLevel` so distinct WOF tiers (such as `locality` vs `localadmin`,
+/// `region` vs `macroregion`, or `country` vs `dependency`) never collide under one level and make
+/// area names ambiguous within a single provider.
 fn layer_to_level(layer: &str) -> Option<AreaLevel> {
     match layer {
         "locality" => Some(AreaLevel::City),
         "county" => Some(AreaLevel::District),
         "region" => Some(AreaLevel::Region),
-        "country" | "dependency" => Some(AreaLevel::Country),
+        "country" => Some(AreaLevel::Country),
         _ => None,
     }
 }
 
-fn non_blank_pair(
+fn canonical_wof_pair(
     gid: Option<&str>,
     name: Option<&str>,
+    expected_wof_layer: &str,
 ) -> Option<(String, String)> {
     let id = gid?.trim();
     let label = name?.trim();
     if id.is_empty() || label.is_empty() {
         return None;
+    }
+    if let Some(rest) = id.strip_prefix("whosonfirst:") {
+        if !rest.starts_with(expected_wof_layer) {
+            return None;
+        }
     }
     Some((id.to_owned(), label.to_owned()))
 }
@@ -183,21 +189,26 @@ fn decode_hierarchy(props: &Properties, exclude: Option<AreaLevel>) -> Vec<Area>
     let entries: [(AreaLevel, Option<(String, String)>); 4] = [
         (
             AreaLevel::City,
-            non_blank_pair(props.locality_gid.as_deref(), props.locality.as_deref()),
+            canonical_wof_pair(props.locality_gid.as_deref(), props.locality.as_deref(), "locality:"),
         ),
         (
             AreaLevel::District,
-            non_blank_pair(props.county_gid.as_deref(), props.county.as_deref()),
+            canonical_wof_pair(props.county_gid.as_deref(), props.county.as_deref(), "county:"),
         ),
         (
             AreaLevel::Region,
-            non_blank_pair(props.region_gid.as_deref(), props.region.as_deref()),
+            canonical_wof_pair(props.region_gid.as_deref(), props.region.as_deref(), "region:"),
         ),
         (
             AreaLevel::Country,
-            non_blank_pair(props.country_gid.as_deref(), props.country.as_deref()).or_else(|| {
-                non_blank_pair(props.dependency_gid.as_deref(), props.dependency.as_deref())
-            }),
+            canonical_wof_pair(props.country_gid.as_deref(), props.country.as_deref(), "country:")
+                .or_else(|| {
+                    canonical_wof_pair(
+                        props.dependency_gid.as_deref(),
+                        props.dependency.as_deref(),
+                        "dependency:",
+                    )
+                }),
         ),
     ];
 

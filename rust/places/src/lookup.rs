@@ -96,6 +96,17 @@ enum Backend {
 
 impl Backend {
     fn build_request(&self, base_url: &str, q: &str) -> Result<(String, reqwest::Url), LookupFailed> {
+        let parsed_base = reqwest::Url::parse(base_url)
+            .map_err(|error| LookupFailed::Configuration(error.to_string()))?;
+        if !parsed_base.username().is_empty()
+            || parsed_base.password().is_some()
+            || parsed_base.query().is_some()
+            || parsed_base.fragment().is_some()
+        {
+            return Err(LookupFailed::Configuration(
+                "provider base_url must not contain userinfo, query parameters, or fragments".into(),
+            ));
+        }
         match self {
             Backend::Mapbox { token } => {
                 let mut url = reqwest::Url::parse(&format!("{base_url}/search/geocode/v6/forward"))
@@ -255,9 +266,11 @@ where
         paid_ref,
     })?;
     if let Some(existing) = other_provider {
-        return Err(LookupFailed::Configuration(format!(
-            "places store already contains known_area rows for provider {existing:?}; cannot write provider {provider:?} without an explicit migration"
-        )));
+        return Err(LookupFailed::ProviderConflict {
+            existing,
+            requested: provider.to_owned(),
+            paid_ref,
+        });
     }
     Ok(())
 }
@@ -515,4 +528,52 @@ pub(crate) async fn lookup(
         candidates,
         paid_ref,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use budget::fakes::FakeLedger;
+
+    #[tokio::test]
+    async fn parked_singleflight_waiter_wakes_immediately_on_spend_cancel() -> Result<(), Box<dyn std::error::Error>> {
+        let state = Arc::new(Mutex::new(WaitState {
+            done: false,
+            wakers: Vec::new(),
+        }));
+        let wait = WaitFuture {
+            state: Arc::clone(&state),
+        };
+        let ledger = FakeLedger::open();
+        let (spend, cancel) = ledger.paying().cancellable();
+
+        let waiter = tokio::spawn(async move {
+            let mut cancelled = std::pin::pin!(spend.cancelled());
+            let mut wait = std::pin::pin!(wait);
+            std::future::poll_fn(|cx| {
+                if cancelled.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+                if wait.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(false);
+                }
+                Poll::Pending
+            })
+            .await
+        });
+
+        // Deterministically wait until the waiter has registered its waker on `WaitState`.
+        loop {
+            let registered = !state.lock().unwrap_or_else(|e| e.into_inner()).wakers.is_empty();
+            if registered {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        cancel.now();
+        let woke_cancelled = waiter.await?;
+        assert!(woke_cancelled, "parked WaitFuture must wake immediately on spend cancellation");
+        Ok(())
+    }
 }
