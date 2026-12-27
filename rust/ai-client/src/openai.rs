@@ -234,7 +234,10 @@ pub(crate) fn encode(call: &WriteCall) -> Result<Vec<u8>, OurSide> {
         body.insert("tool_choice".to_owned(), json!(if tools.callable { "auto" } else { "none" }));
     }
     if let Some(effort) = call.model.reasoning().effort() {
-        body.insert("reasoning_effort".to_owned(), json!(effort));
+        // OpenAI's direct API for gpt-6-* rejects OpenRouter's `"minimal"` alias; its
+        // zero-reasoning tier is `"none"` (`none`, `low`, `medium`, `high`, `xhigh`).
+        let direct_effort = if effort == "minimal" { "none" } else { effort };
+        body.insert("reasoning_effort".to_owned(), json!(direct_effort));
     }
     match serde_json::to_vec(&Value::Object(body)) {
         Ok(bytes) => Ok(bytes),

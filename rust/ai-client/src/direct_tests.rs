@@ -353,7 +353,7 @@ async fn direct_openai_json_and_embed_route_directly_and_settle_listed_cost() {
     assert_eq!(reqs[0].auth.as_deref(), Some("Bearer sk-openai-secret"));
     assert_eq!(reqs[0].body["model"], json!("gpt-6-luna"));
     assert_eq!(reqs[0].body["max_completion_tokens"], json!(256));
-    assert_eq!(reqs[0].body["reasoning_effort"], json!("minimal"));
+    assert_eq!(reqs[0].body["reasoning_effort"], json!("none"));
     assert_eq!(reqs[0].body["store"], json!(false));
     assert_eq!(reqs[0].body["stream"], json!(false));
     assert_eq!(reqs[0].body["response_format"]["type"], json!("json_schema"));
