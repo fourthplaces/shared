@@ -9,10 +9,9 @@ use crate::answer::{Answered, EmbedReason, OurSide, Unanswered};
 use crate::attempt::{attempt, Attempt, Ctx, Gone, Spec};
 use crate::call::Watch;
 use crate::client::{AiClient, Inner};
-use crate::models::{Embedding, Model};
+use crate::models::{Billing, Embedding, Model, Vendor};
 use crate::money::{bytes, hold_for};
 use crate::vendor::{EmbedCall, EmbedReply, Ending};
-use crate::models::Billing;
 
 /// One vector per text, in the order the texts were given, all of one width. The count equals the number of texts: the verb checks it, so a caller does not.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,10 +59,11 @@ async fn embed(ctx: &Ctx<'_>, embedding: &Embedding, texts: &[&str]) -> Result<A
     if texts.iter().any(|text| text.len() > largest) {
         return ended(EmbedReason::InputTooBig, receipts);
     }
-    if inner.windows.openrouter.is_shut() {
+    let vendor = inner.embedder.vendor_for(model);
+    if inner.windows.is_shut(vendor) {
         return ended(EmbedReason::OnOurSide(OurSide::WINDOW_SHUT), receipts);
     }
-    if let Err(why) = inner.embedder.ready() {
+    if let Err(why) = inner.embedder.ready_for(model) {
         return ended(EmbedReason::OnOurSide(why), receipts);
     }
 
@@ -82,19 +82,20 @@ async fn embed(ctx: &Ctx<'_>, embedding: &Embedding, texts: &[&str]) -> Result<A
     };
 
     let embedder = Arc::clone(&inner.embedder);
+    let model_sent = *model;
     ctx.watch.started(1);
-    let made = attempt(ctx, Spec { model: *model, give_up: model.give_up(), hold, operation: "embed", asked: None, answerer: None, request: 1 }, move || async move {
-        embedder.send(body).await
+    let made = attempt(ctx, Spec { vendor, model: *model, give_up: model.give_up(), hold, operation: "embed", asked: None, answerer: None, request: 1 }, move || async move {
+        embedder.send(model_sent, body).await
     })
     .await;
 
-    let end = finish_embed(inner, model, texts, held_in_tokens, receipts, made);
+    let end = finish_embed(inner, vendor, model, texts, held_in_tokens, receipts, made);
     ctx.watch.ended(1, &end);
     end
 }
 
 /// What the paid attempt came to, as an ending. Written apart from the attempt so the observer is told once, for every way it can end.
-fn finish_embed(inner: &Inner, model: &Model, texts: &[&str], held_in_tokens: u64, mut receipts: Vec<PaidRef>, made: Attempt<EmbedReply>) -> Result<Answered<Vectors>, Unanswered<EmbedReason>> {
+fn finish_embed(inner: &Inner, vendor: Vendor, model: &Model, texts: &[&str], held_in_tokens: u64, mut receipts: Vec<PaidRef>, made: Attempt<EmbedReply>) -> Result<Answered<Vectors>, Unanswered<EmbedReason>> {
     match made {
         Attempt::Refused(stop) => ended(stop.into_embed_reason(), receipts),
         Attempt::Lost => ended(EmbedReason::OnOurSide(OurSide::ATTEMPT_LOST), receipts),
@@ -106,9 +107,9 @@ fn finish_embed(inner: &Inner, model: &Model, texts: &[&str], held_in_tokens: u6
                 Ending::TooBig => ended(EmbedReason::InputTooBig, receipts),
                 Ending::Ours { why, shut } => {
                     if shut {
-                        inner.windows.openrouter.shut(&inner.clock);
+                        inner.windows.shut(vendor, &inner.clock);
                     }
-                    tracing::error!(name: "ai_client.account", vendor = model.vendor().label(), why = why.words());
+                    tracing::error!(name: "ai_client.account", vendor = vendor.label(), why = why.words());
                     ended(EmbedReason::OnOurSide(why), receipts)
                 }
                 Ending::Cancelled => ended(EmbedReason::BudgetStopped(budget::Stopped::Cancelled), receipts),

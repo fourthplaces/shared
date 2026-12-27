@@ -8,6 +8,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Vendor {
     OpenRouter,
+    OpenAi,
+    Anthropic,
     TypeSafe,
     AssemblyAi,
     Fixed,
@@ -17,6 +19,8 @@ impl Vendor {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Vendor::OpenRouter => "openrouter",
+            Vendor::OpenAi => "openai",
+            Vendor::Anthropic => "anthropic",
             Vendor::TypeSafe => "typesafe",
             Vendor::AssemblyAi => "assemblyai",
             Vendor::Fixed => "fixed",
@@ -275,9 +279,37 @@ impl Model {
         self.slug
     }
 
+    /// Model ID sent when calling the maker's own API directly (`api.openai.com` or `api.anthropic.com`).
+    /// Computed from `(maker, slug)` rather than stored on `Model` so `size_of::<Model>()` stays compact.
+    pub(crate) fn direct_slug(&self) -> Option<&'static str> {
+        match (self.maker, self.slug) {
+            (Maker::OpenAi, "openai/gpt-6-luna") => Some("gpt-6-luna"),
+            (Maker::OpenAi, "openai/text-embedding-3-small") => Some("text-embedding-3-small"),
+            (Maker::Anthropic, "anthropic/claude-haiku-5.5") => Some("claude-haiku-5-5"),
+            (Maker::Anthropic, "anthropic/claude-sonnet-5.5") => Some("claude-sonnet-5-5"),
+            _ => None,
+        }
+    }
+
     /// True when `served`, the name a reply gives, is a name the vendor is known to report for this model.
+    /// Accepts exact OpenRouter/direct names as well as dated direct-provider snapshots (e.g.
+    /// `gpt-6-luna-2026-09-01` or `claude-haiku-5-5-20260901`), while rejecting sibling variants such as
+    /// `gpt-6-luna-mini`.
     pub(crate) fn reported_as(&self, served: &str) -> bool {
-        self.reported_as.contains(&served)
+        if self.reported_as.contains(&served) {
+            return true;
+        }
+        if let Some(direct) = self.direct_slug() {
+            if served == direct {
+                return true;
+            }
+            if let Some(suffix) = served.strip_prefix(direct).and_then(|rest| rest.strip_prefix('-')) {
+                if is_date_suffix(suffix) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn reasoning(&self) -> Reasoning {
@@ -311,6 +343,16 @@ impl Model {
     pub(crate) const fn sight(&self) -> Sight {
         self.sight
     }
+}
+
+/// Purely numeric/hyphenated date stamp (e.g. `20260901` or `2026-09-01`), so dated snapshots
+/// from direct OpenAI/Anthropic endpoints match their alias without admitting sibling variants.
+fn is_date_suffix(suffix: &str) -> bool {
+    let digits = suffix.bytes().filter(u8::is_ascii_digit).count();
+    digits >= 8
+        && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && suffix.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && suffix.bytes().last().is_some_and(|b| b.is_ascii_digit())
 }
 
 impl fmt::Display for Model {
@@ -355,7 +397,7 @@ pub const LUNA: Model = Model {
     vendor: Vendor::OpenRouter,
     maker: Maker::OpenAi,
     slug: "openai/gpt-6-luna",
-    reported_as: &["openai/gpt-6-luna"],
+    reported_as: &["openai/gpt-6-luna", "gpt-6-luna"],
     reasoning: Reasoning::Minimal,
     context: Context::Tokens(1_050_000),
     give_up: GiveUp::measured(14, "239 Luna calls after a Mercury hang (2026-10-01 Atlitlan and Hennepin runs), all answered: p50 3.65 s, p99 10.5 s, max 13.6 s, 0 failures; session records model-timeouts-2026-10-01/{atl,ed}.chat.json"),
@@ -386,7 +428,7 @@ pub const HAIKU_5_5: Model = Model {
     vendor: Vendor::OpenRouter,
     maker: Maker::Anthropic,
     slug: "anthropic/claude-haiku-5.5",
-    reported_as: &["anthropic/claude-haiku-5.5"],
+    reported_as: &["anthropic/claude-haiku-5.5", "claude-haiku-5.5"],
     reasoning: Reasoning::Minimal,
     context: Context::Tokens(1_000_000),
     give_up: GiveUp::measured(10, "2,110 Haiku 5.5 calls on 2026-10-07 (focus rating, carpool claim and page-read reruns), 0 failures: 2,062 short-prompt calls p99 4.3 s, max 6.7 s; 48 page reads max 9.8 s; raw call files are session scratch, not in the repo"),
@@ -407,7 +449,7 @@ pub const SONNET_5_5: Model = Model {
     vendor: Vendor::OpenRouter,
     maker: Maker::Anthropic,
     slug: "anthropic/claude-sonnet-5.5",
-    reported_as: &["anthropic/claude-sonnet-5.5"],
+    reported_as: &["anthropic/claude-sonnet-5.5", "claude-sonnet-5.5"],
     reasoning: Reasoning::Minimal,
     context: Context::Tokens(1_000_000),
     give_up: GATEWAY,
@@ -584,5 +626,14 @@ mod tests {
         assert_eq!(UNIVERSAL_2.maker(), Maker::AssemblyAi);
         assert_eq!(JEV_1_13.maker(), Maker::TypeSafe);
         assert_eq!(FIXED_ANSWER.maker(), Maker::NoModel);
+    }
+
+    #[test]
+    fn every_openai_and_anthropic_model_has_a_direct_slug() {
+        for model in [LUNA, HAIKU_5_5, SONNET_5_5, *TEXT_EMBEDDING_3_SMALL.model()] {
+            assert!(model.direct_slug().is_some(), "{} is missing a direct_slug mapping", model.slug());
+        }
+        assert!(MERCURY_2_5.direct_slug().is_none());
+        assert!(SOLAR_MINI_4_5.direct_slug().is_none());
     }
 }

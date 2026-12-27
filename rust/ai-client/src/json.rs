@@ -170,6 +170,13 @@ fn ended<O>(reason: Reason, receipts: Vec<PaidRef>) -> Result<O, Unanswered> {
 async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCall, ask: Ask, receipts: &mut Vec<PaidRef>, request_byte_limit: Option<std::num::NonZeroUsize>) -> Sent {
     let Ask { operation, asker, request, largest_body, .. } = ask;
     let inner = ctx.client.inner();
+    let vendor = inner.writer.vendor_for(model);
+    if inner.windows.is_shut(vendor) {
+        return Sent::End(Reason::OnOurSide(OurSide::WINDOW_SHUT));
+    }
+    if let Err(why) = inner.writer.ready_for(model) {
+        return Sent::End(Reason::OnOurSide(why));
+    }
     let body = match inner.writer.encode(call) {
         Ok(bytes) => bytes,
         Err(why) => return Sent::End(Reason::OnOurSide(why)),
@@ -226,8 +233,9 @@ async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCal
         Asker::FallbackOf(check) | Asker::SingleFallbackOf(check) => (check, Some(Answerer::Fallback)),
     };
     let input = call.input.clone();
-    let made = attempt(ctx, Spec { model: *model, give_up, hold, operation, asked: Some(asked), answerer, request }, move || async move {
-        writer.send(body, input).await
+    let model_sent = *model;
+    let made = attempt(ctx, Spec { vendor, model: *model, give_up, hold, operation, asked: Some(asked), answerer, request }, move || async move {
+        writer.send(model_sent, body, input).await
     })
     .await;
 
@@ -242,9 +250,9 @@ async fn send_one(ctx: &Ctx<'_>, model: &Model, give_up: GiveUp, call: &WriteCal
                 Ending::TooBig => Sent::End(Reason::InputTooBig),
                 Ending::Ours { why, shut } => {
                     if shut {
-                        inner.windows.openrouter.shut(&inner.clock);
+                        inner.windows.shut(vendor, &inner.clock);
                     }
-                    tracing::error!(name: "ai_client.account", vendor = model.vendor().label(), why = why.words());
+                    tracing::error!(name: "ai_client.account", vendor = vendor.label(), why = why.words());
                     Sent::End(Reason::OnOurSide(why))
                 }
                 Ending::Cancelled => Sent::End(Reason::BudgetStopped(budget::Stopped::Cancelled)),
@@ -290,11 +298,14 @@ where
     if cached_prefix.as_deref().map_or(0, str::len).saturating_add(user.len()) > prompt.largest_input() {
         return ended(Reason::InputTooBig, receipts);
     }
-    if inner.windows.openrouter.is_shut() {
-        return ended(Reason::OnOurSide(OurSide::WINDOW_SHUT), receipts);
-    }
-    if let Err(why) = inner.writer.ready() {
-        return ended(Reason::OnOurSide(why), receipts);
+    if let Some(first) = prompt.models().first() {
+        let vendor = inner.writer.vendor_for(first);
+        if inner.windows.is_shut(vendor) {
+            return ended(Reason::OnOurSide(OurSide::WINDOW_SHUT), receipts);
+        }
+        if let Err(why) = inner.writer.ready_for(first) {
+            return ended(Reason::OnOurSide(why), receipts);
+        }
     }
 
     let judge = |model: &Model, reply: &WriteReply| judge_plain::<O>(model, reply, check);

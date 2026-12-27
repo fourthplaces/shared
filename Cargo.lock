@@ -32,6 +32,7 @@ dependencies = [
  "ai-client",
  "ai-client-derive",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "budget",
  "bytes",

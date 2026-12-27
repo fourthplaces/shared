@@ -21,15 +21,16 @@ use crate::embed;
 use crate::http::Http;
 use crate::json;
 use crate::models::Embedding;
-use crate::openrouter::OpenRouter;
 use crate::prompt::{Asked, Prompt};
+use crate::router::Router;
 use crate::transcribe::{self, Transcriber};
 use crate::typesafe::TypeSafe;
 use crate::vendor::{Decider, Embedder, Hearer, Writer};
 use crate::windows::Windows;
 
-/// Everything one process shares: the three vendors, their shut windows, the measuring counts and the clock.
+/// Everything one process shares: the vendors, their shut windows, the measuring counts and the clock.
 pub(crate) struct Inner {
+    pub(crate) router: Option<Router>,
     pub(crate) writer: Arc<dyn Writer>,
     pub(crate) embedder: Arc<dyn Embedder>,
     pub(crate) decider: Arc<dyn Decider>,
@@ -76,30 +77,91 @@ impl AiClient {
     /// `OnOurSide` at the first call: the request is built BEFORE the hold, so one that cannot leave books nothing.
     pub fn new(keys: Keys<'_>, clock: Clock) -> AiClient {
         let http = Http::build();
-        // One OpenRouter value answers both asks that go through it, so a key refused for one is refused for the other and they share one window.
-        let openrouter = Arc::new(OpenRouter::new(Some(keys.openrouter), http.clone()));
-        let writer: Arc<dyn Writer> = openrouter.clone();
-        let embedder: Arc<dyn Embedder> = openrouter;
+        let router = Router::new(Some(keys.openrouter), http.clone());
         let decider: Arc<dyn Decider> = Arc::new(TypeSafe::new(keys.typesafe, http.clone()));
         let hearer: Arc<dyn Hearer> = Arc::new(AssemblyAi::new(keys.assemblyai, http, Http::build_upload()));
-        AiClient::from_vendors(writer, embedder, decider, hearer, clock)
+        AiClient::from_router(router, decider, hearer, clock)
     }
 
     /// A client that asks nobody: a call that needs a vendor ends `OnOurSide`, free, before any hold. For a process that runs commands that pay
     /// nothing, where five sites used to invent a key string, and a call made with a made-up key reaches the vendor and shuts its window.
     pub fn without_keys(clock: Clock) -> AiClient {
         let http = Http::build();
-        let openrouter = Arc::new(OpenRouter::new(None, http.clone()));
-        let writer: Arc<dyn Writer> = openrouter.clone();
-        let embedder: Arc<dyn Embedder> = openrouter;
+        let router = Router::new(None, http.clone());
         let decider: Arc<dyn Decider> = Arc::new(TypeSafe::new(None, http.clone()));
         let hearer: Arc<dyn Hearer> = Arc::new(AssemblyAi::new(None, http, Http::build_upload()));
-        AiClient::from_vendors(writer, embedder, decider, hearer, clock)
+        AiClient::from_router(router, decider, hearer, clock)
     }
 
+    /// Routes `openai/*` models (`LUNA`, `TEXT_EMBEDDING_3_SMALL`, etc.) directly to OpenAI
+    /// (`api.openai.com`) instead of OpenRouter while keeping OpenRouter as the fallback for all
+    /// other models. Additive and non-breaking: `Keys` stays unchanged, and chaining with
+    /// `with_direct_anthropic` enables both direct providers on the same client.
+    pub fn with_direct_openai(self, key: &str) -> AiClient {
+        let Some(router) = &self.inner.router else {
+            return self;
+        };
+        let next = router.with_direct_openai(key);
+        let mut client = AiClient::from_router(
+            next,
+            Arc::clone(&self.inner.decider),
+            Arc::clone(&self.inner.hearer),
+            self.inner.clock.clone(),
+        );
+        client.call_starts = self.call_starts;
+        client
+    }
+
+    /// Routes `anthropic/*` models (`HAIKU_5_5`, `SONNET_5_5`, etc.) directly to Anthropic
+    /// (`api.anthropic.com`) instead of OpenRouter while keeping OpenRouter as the fallback for
+    /// all other models. Additive and non-breaking: `Keys` stays unchanged, and chaining with
+    /// `with_direct_openai` enables both direct providers on the same client.
+    pub fn with_direct_anthropic(self, key: &str) -> AiClient {
+        let Some(router) = &self.inner.router else {
+            return self;
+        };
+        let next = router.with_direct_anthropic(key);
+        let mut client = AiClient::from_router(
+            next,
+            Arc::clone(&self.inner.decider),
+            Arc::clone(&self.inner.hearer),
+            self.inner.clock.clone(),
+        );
+        client.call_starts = self.call_starts;
+        client
+    }
+
+    pub(crate) fn from_router(router: Router, decider: Arc<dyn Decider>, hearer: Arc<dyn Hearer>, clock: Clock) -> AiClient {
+        let shared = Arc::new(router.clone());
+        let writer: Arc<dyn Writer> = shared.clone();
+        let embedder: Arc<dyn Embedder> = shared;
+        AiClient {
+            inner: Arc::new(Inner {
+                router: Some(router),
+                writer,
+                embedder,
+                decider,
+                hearer,
+                windows: Windows::new(),
+                counters: Counters::default(),
+                clock,
+            }),
+            call_starts: CallStarts::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_router(router: Router, clock: Clock) -> AiClient {
+        let http = Http::build();
+        let decider: Arc<dyn Decider> = Arc::new(TypeSafe::new(None, http.clone()));
+        let hearer: Arc<dyn Hearer> = Arc::new(AssemblyAi::new(None, http, Http::build_upload()));
+        AiClient::from_router(router, decider, hearer, clock)
+    }
+
+    #[cfg(any(test, feature = "fakes"))]
     pub(crate) fn from_vendors(writer: Arc<dyn Writer>, embedder: Arc<dyn Embedder>, decider: Arc<dyn Decider>, hearer: Arc<dyn Hearer>, clock: Clock) -> AiClient {
         AiClient {
-            inner: Arc::new(Inner { writer, embedder, decider, hearer, windows: Windows::new(), counters: Counters::default(), clock }),
+            inner: Arc::new(Inner { router: None, writer, embedder, decider, hearer, windows: Windows::new(), counters: Counters::default(), clock }),
             call_starts: CallStarts::default(),
         }
     }

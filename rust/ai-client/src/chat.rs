@@ -317,11 +317,14 @@ where
     let max_requests = usize::from(max_requests);
 
     // Free refusals, before any hold.
-    if inner.windows.openrouter.is_shut() {
-        return Err(refuse(OurSide::WINDOW_SHUT, Vec::new()));
-    }
-    if let Err(why) = inner.writer.ready() {
-        return Err(refuse(why, Vec::new()));
+    if let Some(first) = job.prompt.models().first() {
+        let vendor = inner.writer.vendor_for(first);
+        if inner.windows.is_shut(vendor) {
+            return Err(refuse(OurSide::WINDOW_SHUT, Vec::new()));
+        }
+        if let Err(why) = inner.writer.ready_for(first) {
+            return Err(refuse(why, Vec::new()));
+        }
     }
     // With a tool, the last request is sent with the tools barred, so one request is a chat that can never call it.
     if max_requests == 0 || (!tools.is_empty() && max_requests < 2) {

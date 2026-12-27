@@ -116,17 +116,24 @@ pub(crate) enum UploadFailed {
     BodyFailed,
 }
 
-/// One POST of bytes we built. A transport error is reduced to `NoReply`. The reply is read whole: its two vendors
+/// One POST of bytes we built. A transport error is reduced to `NoReply`. The reply is read whole: its vendors
 /// answer in kilobytes.
 pub(crate) async fn post(client: &reqwest::Client, url: &str, auth: &HeaderValue, body: Vec<u8>) -> Result<(u16, Vec<u8>), NoReply> {
-    let sent = client
-        .post(url)
-        .header(AUTHORIZATION, auth.clone())
-        .header(CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await;
-    let response = match sent {
+    post_headers(client, url, &[(AUTHORIZATION.as_str(), auth.clone())], body).await
+}
+
+/// One POST of JSON bytes with explicit headers (e.g. `x-api-key` + `anthropic-version`).
+pub(crate) async fn post_headers(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, HeaderValue)],
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), NoReply> {
+    let mut request = client.post(url).header(CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, value.clone());
+    }
+    let response = match request.body(body).send().await {
         Ok(r) => r,
         Err(e) => return Err(no_reply(&e)),
     };

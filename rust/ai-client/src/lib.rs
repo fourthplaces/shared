@@ -16,6 +16,7 @@
 extern crate self as ai_client;
 
 mod answer;
+mod anthropic;
 mod assemblyai;
 mod attempt;
 mod cached;
@@ -27,6 +28,8 @@ mod client;
 mod counters;
 mod decide;
 mod digest;
+#[cfg(test)]
+mod direct_tests;
 mod embed;
 #[cfg(feature = "fakes")]
 pub mod fakes;
@@ -35,9 +38,11 @@ mod json;
 mod layout;
 mod models;
 mod money;
+mod openai;
 mod openrouter;
 mod picture;
 mod prompt;
+mod router;
 mod schema;
 mod seal;
 mod span;

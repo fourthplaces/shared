@@ -38,7 +38,7 @@ pub(crate) fn call(spec: &Spec) -> tracing::Span {
     tracing::info_span!(
         Span::Call.name(),
         operation = spec.operation,
-        vendor = spec.model.vendor().label(),
+        vendor = spec.vendor.label(),
         model = %spec.model,
         asked = spec.asked,
         answerer = spec.answerer.map(Answerer::word),

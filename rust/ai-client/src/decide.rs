@@ -259,7 +259,7 @@ where
     let decider = std::sync::Arc::clone(&inner.decider);
     let asked = check.name();
     ctx.watch.started(1);
-    let made = attempt(ctx, Spec { model: JEV_1_13, give_up: JEV_1_13.give_up(), hold, operation: "decide", asked: Some(asked), answerer: Some(Answerer::Jev), request: 1 }, move || async move {
+    let made = attempt(ctx, Spec { vendor: JEV_1_13.vendor(), model: JEV_1_13, give_up: JEV_1_13.give_up(), hold, operation: "decide", asked: Some(asked), answerer: Some(Answerer::Jev), request: 1 }, move || async move {
         decider.send(asked, body).await
     })
     .await;
