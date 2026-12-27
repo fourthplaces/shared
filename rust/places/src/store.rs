@@ -46,6 +46,17 @@ pub struct Place {
     pub areas: Vec<Area>,
 }
 
+impl Place {
+    /// Typed administrative level when this stored place itself IS an administrative area
+    /// (`City`, `District`, `Region`, or `Country`), independent of raw provider `kind` strings.
+    pub fn own_area_level(&self) -> Option<AreaLevel> {
+        self.areas
+            .iter()
+            .find(|a| a.feature_id == self.feature_id)
+            .map(|a| a.level)
+    }
+}
+
 /// Writes the areas of every candidate in `candidates` on the caller's transaction: one `known_area`
 /// row per distinct area and, for a candidate paired with `Some(place_id)` (it was accepted), the
 /// place's `place_area` row for each level.

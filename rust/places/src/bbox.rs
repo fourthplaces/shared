@@ -202,6 +202,21 @@ pub fn append_place_is_fine_to(qb: &mut QueryBuilder<'_, Postgres>) {
     qb.push("SELECT _pp.id, (_pp.precision <> 'coarse') AS is_fine FROM places.place _pp");
 }
 
+/// Pushes a SQL subquery projecting `(id, own_area_level)` from `places.place`, where
+/// `own_area_level` is `'city'`, `'district'`, `'region'`, or `'country'` when the place itself is
+/// an administrative area (`places.place_area.feature_id = places.place.feature_id`), and `NULL`
+/// otherwise (venues, addresses, neighborhoods, sub-city localities). Keeps provider-specific `kind`
+/// strings encapsulated inside `places`.
+pub fn append_place_own_area_level_to(qb: &mut QueryBuilder<'_, Postgres>) {
+    qb.push(
+        "SELECT _po.id, \
+         (SELECT _pa.level FROM places.place_area _pa \
+          WHERE _pa.place_id = _po.id AND _pa.feature_id = _po.feature_id \
+          LIMIT 1) AS own_area_level \
+         FROM places.place _po",
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

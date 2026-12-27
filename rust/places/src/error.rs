@@ -57,12 +57,13 @@ pub enum LookupFailed {
     /// Budget stopped mid-call. The charge may exist.
     #[error("lookup stopped: {0}")]
     BudgetStopped(budget::Stopped),
-    /// Network error or non-2xx response. The charge is unknown; `paid_ref` identifies the
-    /// reservation so the caller can record the charge (visible via `Debug` only).
+    /// Network error or non-2xx response. When the provider call was metered, `paid_ref`
+    /// identifies the reservation so the caller can record the charge (visible via `Debug` only);
+    /// `None` for unmetered/self-hosted providers.
     #[error("lookup HTTP error: {message}")]
     Http {
         message: String,
-        paid_ref: budget::PaidRef,
+        paid_ref: Option<budget::PaidRef>,
     },
     /// The response body could not be decoded. `paid_ref` is `Some` when the HTTP call was
     /// billed (a fresh miss); `None` when the failure came from a cached body (data corruption
@@ -85,11 +86,13 @@ pub enum LookupFailed {
 }
 
 impl LookupFailed {
-    /// Ledger reservation booked by this failed lookup, if the call reached Mapbox before failing.
+    /// Ledger reservation booked by this failed lookup, if a metered provider call was placed
+    /// before failing.
     pub fn paid_ref(&self) -> Option<budget::PaidRef> {
         match self {
-            LookupFailed::Http { paid_ref, .. } => Some(*paid_ref),
-            LookupFailed::Parse { paid_ref, .. } | LookupFailed::Store { paid_ref, .. } => *paid_ref,
+            LookupFailed::Http { paid_ref, .. }
+            | LookupFailed::Parse { paid_ref, .. }
+            | LookupFailed::Store { paid_ref, .. } => *paid_ref,
             LookupFailed::EmptyQuery
             | LookupFailed::Configuration(_)
             | LookupFailed::OutOfBudget(_)
