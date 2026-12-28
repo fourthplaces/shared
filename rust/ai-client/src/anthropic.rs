@@ -4,7 +4,9 @@
 //! creation and cache read tokens) rather than a dollar figure, so cost settles as `Bill::listed`
 //! (`CallCost::at_price`) from `models.rs`'s single price table.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use budget::{FailCost, Usd};
@@ -23,6 +25,30 @@ use crate::vendor::{
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const OUTPUT_TOOL_NAME: &str = "__ai_client_output";
+const MAX_FALLBACK_CACHE_ENTRIES: usize = 256;
+
+/// How a direct Anthropic request was encoded on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireMode {
+    /// Standard GA `output_config.format` strict grammar (primary path).
+    StrictGrammar,
+    /// Non-strict forced single-tool fallback (`__ai_client_output`) used automatically when
+    /// Anthropic's grammar compiler rejects a schema as too large (`400 schema_too_complex`).
+    OutputTool,
+    /// Non-strict multi-tool + prompt-schema fallback when caller tools were already present.
+    PromptOnly,
+}
+
+impl WireMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            WireMode::StrictGrammar => "strict_grammar",
+            WireMode::OutputTool => "output_tool",
+            WireMode::PromptOnly => "prompt_only",
+        }
+    }
+}
 
 /// What this vendor's failed request came to. Raw numbers and short machine `error.type` tokens
 /// only; vendor error messages are never retained.
@@ -34,6 +60,7 @@ pub(crate) enum Fault {
     Status {
         code: u16,
         error_type: Option<String>,
+        hint: &'static str,
     },
     NotSent(OurSide),
 }
@@ -53,6 +80,10 @@ struct Transport {
 pub(crate) struct Anthropic {
     setup: Result<Transport, OurSide>,
     base_url: String,
+    /// Bounded cache of request schema hashes that Anthropic's strict CFG grammar compiler
+    /// rejected with HTTP 400 `schema_too_complex`, so subsequent calls skip straight to the
+    /// non-strict fallback without paying an extra 400 round-trip.
+    grammar_fallback_cache: Mutex<HashSet<u64>>,
 }
 
 impl Anthropic {
@@ -74,6 +105,7 @@ impl Anthropic {
         Anthropic {
             setup,
             base_url: DEFAULT_BASE_URL.to_owned(),
+            grammar_fallback_cache: Mutex::new(HashSet::new()),
         }
     }
 
@@ -87,6 +119,24 @@ impl Anthropic {
         format!("{}/messages", self.base_url)
     }
 
+    fn is_grammar_fallback_cached(&self, key: u64) -> bool {
+        self.grammar_fallback_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    }
+
+    fn record_grammar_fallback(&self, key: u64) {
+        let mut cache = self
+            .grammar_fallback_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_FALLBACK_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key);
+    }
+
     async fn exchange(&self, model: Model, body: Vec<u8>) -> Result<WriteReply, Fault> {
         let transport = match &self.setup {
             Ok(t) => t,
@@ -97,12 +147,56 @@ impl Anthropic {
             ("x-api-key", transport.api_key.clone()),
             ("anthropic-version", transport.version.clone()),
         ];
-        let (code, bytes) = http::post_headers(&transport.client, &url, &headers, body).await?;
-        if (200..300).contains(&code) {
-            read_reply(model, &bytes)
-        } else {
-            Err(read_failure(code, &bytes))
+
+        let cache_key = grammar_cache_key(&body);
+        if let Some(key) = cache_key {
+            if self.is_grammar_fallback_cached(key) {
+                if let Some((fallback_body, mode)) = rewrite_without_strict_grammar(&body) {
+                    let (code, bytes) =
+                        http::post_headers(&transport.client, &url, &headers, fallback_body)
+                            .await?;
+                    return if (200..300).contains(&code) {
+                        read_reply_for_mode(model, &bytes, mode)
+                    } else {
+                        Err(read_failure(code, &bytes))
+                    };
+                }
+            }
         }
+
+        let (code, bytes) =
+            http::post_headers(&transport.client, &url, &headers, body.clone()).await?;
+        if (200..300).contains(&code) {
+            return read_reply_for_mode(model, &bytes, WireMode::StrictGrammar);
+        }
+
+        let fault = read_failure(code, &bytes);
+        if matches!(
+            fault,
+            Fault::Status {
+                code: 400,
+                hint: "schema_too_complex",
+                ..
+            }
+        ) {
+            if let Some((fallback_body, mode)) = rewrite_without_strict_grammar(&body) {
+                if let Some(key) = cache_key {
+                    self.record_grammar_fallback(key);
+                }
+                tracing::info!(
+                    name: "ai_client.anthropic_grammar_fallback",
+                    mode = mode.as_str(),
+                );
+                let (fb_code, fb_bytes) =
+                    http::post_headers(&transport.client, &url, &headers, fallback_body).await?;
+                return if (200..300).contains(&fb_code) {
+                    read_reply_for_mode(model, &fb_bytes, mode)
+                } else {
+                    Err(read_failure(fb_code, &fb_bytes))
+                };
+            }
+        }
+        Err(fault)
     }
 }
 
@@ -397,7 +491,112 @@ fn assistant_message(text: &str, calls: &[Called]) -> Value {
     json!({ "role": "assistant", "content": blocks })
 }
 
+#[cfg(test)]
 pub(crate) fn read_reply(model: Model, bytes: &[u8]) -> Result<WriteReply, Fault> {
+    read_reply_for_mode(model, bytes, WireMode::StrictGrammar)
+}
+
+fn grammar_cache_key(body_bytes: &[u8]) -> Option<u64> {
+    let Value::Object(obj) = serde_json::from_slice::<Value>(body_bytes).ok()? else {
+        return None;
+    };
+    let output_config = obj.get("output_config");
+    let tools = obj.get("tools");
+    if output_config.is_none() && tools.is_none() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(oc) = output_config {
+        oc.to_string().hash(&mut hasher);
+    }
+    if let Some(t) = tools {
+        t.to_string().hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// Rewrites an encoded Anthropic Messages request that exceeded the strict CFG grammar compiler's
+/// size limit so it bypasses strict grammar compilation while `ai-client` still validates 100% of
+/// the returned JSON locally against the declared schema:
+/// - No caller tools: replaces `output_config` with a single non-strict forced tool
+///   (`__ai_client_output`) whose `input_schema` is the exact sanitized schema.
+/// - Caller tools present: drops `output_config` and `strict: true` from tools, and appends the
+///   schema instruction to `system` so non-tool answers still emit raw JSON.
+fn rewrite_without_strict_grammar(body_bytes: &[u8]) -> Option<(Vec<u8>, WireMode)> {
+    let Value::Object(mut obj) = serde_json::from_slice::<Value>(body_bytes).ok()? else {
+        return None;
+    };
+    let output_schema = obj
+        .remove("output_config")
+        .and_then(|mut oc| oc.as_object_mut()?.remove("format"))
+        .and_then(|mut fmt| fmt.as_object_mut()?.remove("schema"));
+
+    let mut stripped_strict_tool = false;
+    let has_caller_tools = match obj.get_mut("tools") {
+        Some(Value::Array(tools)) if !tools.is_empty() => {
+            for tool in tools.iter_mut() {
+                if let Some(tmap) = tool.as_object_mut() {
+                    if tmap.remove("strict").is_some() {
+                        stripped_strict_tool = true;
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    };
+
+    if !has_caller_tools {
+        let schema = output_schema?;
+        obj.insert(
+            "tools".to_owned(),
+            json!([{
+                "name": OUTPUT_TOOL_NAME,
+                "description": "Return the structured JSON response matching this schema.",
+                "input_schema": schema,
+            }]),
+        );
+        obj.insert(
+            "tool_choice".to_owned(),
+            json!({ "type": "tool", "name": OUTPUT_TOOL_NAME }),
+        );
+        let bytes = serde_json::to_vec(&Value::Object(obj)).ok()?;
+        return Some((bytes, WireMode::OutputTool));
+    }
+
+    if output_schema.is_none() && !stripped_strict_tool {
+        return None;
+    }
+    if let Some(schema) = output_schema {
+        let instruction = format!(
+            "\n\nWhen giving your final response without calling a tool, reply with ONLY a single raw JSON object (no markdown code fences or prose) matching this JSON Schema:\n{schema}"
+        );
+        match obj.get_mut("system") {
+            Some(Value::String(sys)) => sys.push_str(&instruction),
+            _ => {
+                obj.insert("system".to_owned(), Value::String(instruction));
+            }
+        }
+    }
+    let bytes = serde_json::to_vec(&Value::Object(obj)).ok()?;
+    Some((bytes, WireMode::PromptOnly))
+}
+
+fn strip_json_fence(text: &str) -> String {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return text.to_owned();
+    };
+    let Some(after_lang) = rest.find('\n').and_then(|nl| rest.get(nl + 1..)) else {
+        return text.to_owned();
+    };
+    let Some(inner) = after_lang.strip_suffix("```") else {
+        return text.to_owned();
+    };
+    inner.trim().to_owned()
+}
+
+fn read_reply_for_mode(model: Model, bytes: &[u8], mode: WireMode) -> Result<WriteReply, Fault> {
     let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
         return Err(Fault::Garbled);
     };
@@ -410,6 +609,7 @@ pub(crate) fn read_reply(model: Model, bytes: &[u8]) -> Result<WriteReply, Fault
 
     let mut content = String::new();
     let mut calls = Vec::new();
+    let mut matched_output_tool = false;
     for block in blocks {
         let Some(kind) = block.get("type").and_then(Value::as_str) else {
             return Err(Fault::Garbled);
@@ -419,7 +619,9 @@ pub(crate) fn read_reply(model: Model, bytes: &[u8]) -> Result<WriteReply, Fault
                 let Some(text) = block.get("text").and_then(Value::as_str) else {
                     return Err(Fault::Garbled);
                 };
-                content.push_str(text);
+                if !matched_output_tool {
+                    content.push_str(text);
+                }
             }
             "tool_use" => {
                 let Some(id) = block.get("id").and_then(Value::as_str) else {
@@ -431,21 +633,31 @@ pub(crate) fn read_reply(model: Model, bytes: &[u8]) -> Result<WriteReply, Fault
                 let Some(input) = block.get("input") else {
                     return Err(Fault::Garbled);
                 };
-                calls.push(Called {
-                    id: id.to_owned(),
-                    name: name.to_owned(),
-                    arguments: input.to_string(),
-                });
+                if mode == WireMode::OutputTool && name == OUTPUT_TOOL_NAME {
+                    content = input.to_string();
+                    matched_output_tool = true;
+                } else {
+                    calls.push(Called {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        arguments: input.to_string(),
+                    });
+                }
             }
             // Thinking or server-side metadata blocks are ignored when reading the answer.
             _ => {}
         }
     }
 
+    if mode == WireMode::PromptOnly && calls.is_empty() {
+        content = strip_json_fence(&content);
+    }
+
     let stop_reason = root.get("stop_reason").and_then(Value::as_str);
     let vendor_refused = stop_reason == Some("refusal");
     let finish = match stop_reason {
         Some("end_turn" | "stop_sequence" | "refusal") => Finish::Stop,
+        Some("tool_use") if matched_output_tool => Finish::Stop,
         Some("max_tokens") => Finish::Length,
         _ => Finish::Other,
     };
@@ -545,7 +757,7 @@ fn classify(fault: &Fault) -> Ending {
         Fault::NoReply(NoReply::Hung | NoReply::Dropped) | Fault::ErrorObject => Ending::World,
         Fault::Garbled => Ending::Unreadable,
         Fault::NotSent(why) => Ending::Ours { why: *why, shut: false },
-        Fault::Status { code, error_type } => {
+        Fault::Status { code, error_type, .. } => {
             let kind = error_type.as_deref();
             match *code {
                 // Anthropic uses 529 (`overloaded_error`) in addition to 429 and 5xx.
@@ -570,7 +782,7 @@ fn classify(fault: &Fault) -> Ending {
 fn classify_error_hint(message: Option<&str>) -> &'static str {
     let Some(msg) = message else { return "none" };
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("too complex") || lower.contains("grammar") && lower.contains("limit") {
+    if lower.contains("too complex") || lower.contains("too large") || lower.contains("grammar") {
         "schema_too_complex"
     } else if lower.contains("credit balance") || lower.contains("billing") {
         "credit_balance"
@@ -614,5 +826,5 @@ fn read_failure(code: u16, bytes: &[u8]) -> Fault {
         error_type = error_type.as_deref().unwrap_or("none"),
         hint,
     );
-    Fault::Status { code, error_type }
+    Fault::Status { code, error_type, hint }
 }
