@@ -259,7 +259,8 @@ fn user_message(call: &WriteCall, at: usize, text: &str) -> Value {
 /// JSON Schema keywords rejected by Anthropic's GA Structured Outputs and strict tool grammar
 /// compiler (HTTP 400 `invalid_request_error`). Rust `serde` deserialization and caller validation
 /// still enforce every bound locally after decoding.
-const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 16] = [
+const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 17] = [
+    "default",
     "minimum",
     "maximum",
     "exclusiveMinimum",
@@ -564,20 +565,54 @@ fn classify(fault: &Fault) -> Ending {
     }
 }
 
-/// Reduces a non-2xx reply to status + short machine `error.type`. `error.message` is dropped.
+/// Maps a raw vendor error message into a closed static diagnostic category without retaining or
+/// logging any vendor prose or user data.
+fn classify_error_hint(message: Option<&str>) -> &'static str {
+    let Some(msg) = message else { return "none" };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("too complex") || lower.contains("grammar") && lower.contains("limit") {
+        "schema_too_complex"
+    } else if lower.contains("credit balance") || lower.contains("billing") {
+        "credit_balance"
+    } else if lower.contains("output_config") {
+        "output_config"
+    } else if lower.contains("schema") || lower.contains("$ref") || lower.contains("additionalproperties") {
+        "schema_invalid"
+    } else if lower.contains("model") {
+        "model_invalid"
+    } else if lower.contains("max_tokens") {
+        "max_tokens"
+    } else if lower.contains("thinking") {
+        "thinking"
+    } else if lower.contains("prompt is too long") || lower.contains("context") {
+        "context_length"
+    } else if lower.contains("rate limit") {
+        "rate_limit"
+    } else {
+        "other"
+    }
+}
+
+/// Reduces a non-2xx reply to status + short machine `error.type`. `error.message` is dropped
+/// after mapping to a closed static `hint` category.
 fn read_failure(code: u16, bytes: &[u8]) -> Fault {
-    let error_type = match serde_json::from_slice::<Value>(bytes) {
-        Ok(body) => body
-            .get("error")
-            .and_then(|e| e.get("type"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        Err(_err) => None,
+    let (error_type, hint) = match serde_json::from_slice::<Value>(bytes) {
+        Ok(body) => {
+            let err = body.get("error");
+            let error_type = err
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let hint = classify_error_hint(err.and_then(|e| e.get("message")).and_then(Value::as_str));
+            (error_type, hint)
+        }
+        Err(_err) => (None, "unparseable"),
     };
     tracing::warn!(
         name: "ai_client.anthropic_http_error",
         status = code,
         error_type = error_type.as_deref().unwrap_or("none"),
+        hint,
     );
     Fault::Status { code, error_type }
 }
