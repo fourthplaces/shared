@@ -1211,3 +1211,119 @@ fn openai_and_anthropic_sanitize_ref_siblings_const_and_integer_formats() {
         json!({ "type": "string", "enum": ["text"] })
     );
 }
+
+#[tokio::test]
+async fn direct_anthropic_grammar_too_large_falls_back_to_output_tool_and_caches() {
+    let openrouter = MockServer::start([]).await;
+    let grammar_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or reduce the number of strict tools."
+        }
+    });
+    let tool_ok_1 = json!({
+        "id": "msg_fb1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [
+            { "type": "text", "text": "Returning structured answer." },
+            {
+                "type": "tool_use",
+                "id": "toolu_out_1",
+                "name": "__ai_client_output",
+                "input": { "answer": { "word": "first" }, "declined": null }
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": { "input_tokens": 100, "output_tokens": 50 }
+    });
+    let tool_ok_2 = json!({
+        "id": "msg_fb2",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_out_2",
+                "name": "__ai_client_output",
+                "input": { "answer": { "word": "second" }, "declined": null }
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": { "input_tokens": 100, "output_tokens": 50 }
+    });
+
+    let anthropic = MockServer::start([
+        // Call 1 attempt 1: strict output_config hits grammar-too-large 400
+        MockStep::status(StatusCode::BAD_REQUEST, grammar_400),
+        // Call 1 retry: automatic non-strict __ai_client_output forced tool succeeds
+        MockStep::ok(tool_ok_1),
+        // Call 2: cached schema hash skips straight to __ai_client_output with zero extra 400
+        MockStep::ok(tool_ok_2),
+    ])
+    .await;
+
+    let ai = test_client(
+        (&openrouter.base_url, Some("sk-or-unused")),
+        None,
+        Some((&anthropic.base_url, "sk-ant-secret")),
+    );
+    let ledger = FakeLedger::open();
+    let spend = ledger.paying();
+
+    let first = ai
+        .json(&HAIKU_PROMPT, &Ask { question: "One?".into() }, &spend)
+        .await
+        .expect("grammar-too-large must succeed via non-strict output tool");
+    assert_eq!(first.answer, Answer { word: "first".into() });
+    assert_eq!(first.answered_by, HAIKU_5_5);
+
+    let second = ai
+        .json(&HAIKU_PROMPT, &Ask { question: "Two?".into() }, &spend)
+        .await
+        .expect("cached schema must skip straight to non-strict output tool");
+    assert_eq!(second.answer, Answer { word: "second".into() });
+
+    let reqs = anthropic.requests();
+    assert_eq!(reqs.len(), 3, "call 1 = 400 + fallback; call 2 = direct cached fallback");
+    assert!(reqs[0].body.get("output_config").is_some());
+    assert!(reqs[0].body.get("tools").is_none());
+
+    for req in [&reqs[1], &reqs[2]] {
+        assert!(req.body.get("output_config").is_none());
+        assert_eq!(req.body["tool_choice"], json!({ "type": "tool", "name": "__ai_client_output" }));
+        assert_eq!(req.body["tools"][0]["name"], json!("__ai_client_output"));
+        assert!(req.body["tools"][0].get("strict").is_none(), "fallback tool must NOT set strict: true");
+        assert!(req.body["tools"][0]["input_schema"].is_object());
+    }
+}
+
+#[tokio::test]
+async fn direct_anthropic_non_grammar_400_does_not_retry_fallback() {
+    let openrouter = MockServer::start([]).await;
+    let billing_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Your credit balance is too low to access the Anthropic API."
+        }
+    });
+    let anthropic = MockServer::start([MockStep::status(StatusCode::BAD_REQUEST, billing_400)]).await;
+    let ai = test_client(
+        (&openrouter.base_url, Some("sk-or-unused")),
+        None,
+        Some((&anthropic.base_url, "sk-ant-secret")),
+    );
+    let ledger = FakeLedger::open();
+    let spend = ledger.paying();
+
+    let err = ai
+        .json(&HAIKU_PROMPT, &Ask { question: "Fail?".into() }, &spend)
+        .await
+        .expect_err("credit balance 400 must fail immediately without fallback retry");
+    assert_eq!(err.trouble(), crate::Trouble::OurSetup);
+    assert_eq!(anthropic.requests().len(), 1);
+}
