@@ -173,13 +173,16 @@ pub(crate) fn encode(call: &WriteCall) -> Result<Vec<u8>, OurSide> {
     body.insert("messages".to_owned(), Value::Array(messages));
 
     // Anthropic GA Structured Outputs (`output_config.format`): guarantees JSON adherence to the
-    // strict schema inside the assistant text content block.
+    // strict schema inside the assistant text content block. Anthropic's grammar compiler rejects
+    // numeric/array/object constraint keywords (`minimum`, `maximum`, `maxItems`, `minItems > 1`,
+    // etc.) that `schemars` emits for Rust unsigned integers (`usize`/`u32`), so sanitize here on
+    // the wire without altering `schema::sent` or `Prompt::digest()`.
     body.insert(
         "output_config".to_owned(),
         json!({
             "format": {
                 "type": "json_schema",
-                "schema": &*call.schema,
+                "schema": sanitize_schema(&call.schema),
             }
         }),
     );
@@ -192,7 +195,7 @@ pub(crate) fn encode(call: &WriteCall) -> Result<Vec<u8>, OurSide> {
                 json!({
                     "name": tool.name,
                     "description": tool.description,
-                    "input_schema": tool.parameters,
+                    "input_schema": sanitize_schema(&tool.parameters),
                     "strict": true,
                 })
             })
@@ -242,7 +245,7 @@ fn user_message(call: &WriteCall, at: usize, text: &str) -> Value {
                 },
             ],
         }),
-        (None, Some(prefix), 0) => json!({
+        (None, Some(prefix), 0) if !prefix.is_empty() => json!({
             "role": "user",
             "content": [
                 { "type": "text", "text": prefix, "cache_control": { "type": "ephemeral" } },
@@ -250,6 +253,107 @@ fn user_message(call: &WriteCall, at: usize, text: &str) -> Value {
             ],
         }),
         _ => json!({ "role": "user", "content": text }),
+    }
+}
+
+/// JSON Schema keywords rejected by Anthropic's GA Structured Outputs and strict tool grammar
+/// compiler (HTTP 400 `invalid_request_error`). Rust `serde` deserialization and caller validation
+/// still enforce every bound locally after decoding.
+const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 15] = [
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+    "patternProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+];
+
+/// String `format` values accepted by Anthropic's structured output grammar compiler.
+const SUPPORTED_STRING_FORMATS: [&str; 10] = [
+    "date-time",
+    "time",
+    "date",
+    "duration",
+    "email",
+    "hostname",
+    "uri",
+    "ipv4",
+    "ipv6",
+    "uuid",
+];
+
+const SUBSCHEMA_SINGLE: [&str; 6] = ["items", "additionalProperties", "not", "if", "then", "else"];
+const SUBSCHEMA_LIST: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
+const SUBSCHEMA_MAP: [&str; 3] = ["properties", "$defs", "definitions"];
+
+/// Returns a copy of `schema` stripped of validation keywords Anthropic's strict grammar rejects.
+/// Walks only JSON Schema subschema positions so object property names (e.g. a field literally
+/// named `"minimum"` or `"maximum"`) are never removed.
+pub(crate) fn sanitize_schema(schema: &Value) -> Value {
+    let mut copy = schema.clone();
+    sanitize_node(&mut copy);
+    copy
+}
+
+fn node_allows_string(map: &Map<String, Value>) -> bool {
+    match map.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|k| k.as_str() == Some("string")),
+        _ => false,
+    }
+}
+
+fn sanitize_node(node: &mut Value) {
+    let Value::Object(map) = node else { return };
+
+    for key in UNSUPPORTED_SCHEMA_KEYWORDS {
+        map.remove(key);
+    }
+
+    // Anthropic accepts `minItems` ONLY for 0 or 1; larger values fail with HTTP 400.
+    if let Some(min_items) = map.get("minItems") {
+        if !matches!(min_items.as_u64(), Some(0 | 1)) {
+            map.remove("minItems");
+        }
+    }
+
+    // Strip non-string formats (such as schemars's `uint` / `uint32` / `int64` / `double`) and
+    // any string format outside Anthropic's allowlist.
+    if let Some(fmt) = map.get("format") {
+        let keep = node_allows_string(map)
+            && fmt.as_str().is_some_and(|f| SUPPORTED_STRING_FORMATS.contains(&f));
+        if !keep {
+            map.remove("format");
+        }
+    }
+
+    for key in SUBSCHEMA_MAP {
+        if let Some(Value::Object(entries)) = map.get_mut(key) {
+            for sub in entries.values_mut() {
+                sanitize_node(sub);
+            }
+        }
+    }
+    for key in SUBSCHEMA_SINGLE {
+        if let Some(sub) = map.get_mut(key) {
+            sanitize_node(sub);
+        }
+    }
+    for key in SUBSCHEMA_LIST {
+        if let Some(Value::Array(subs)) = map.get_mut(key) {
+            for sub in subs {
+                sanitize_node(sub);
+            }
+        }
     }
 }
 
@@ -454,5 +558,10 @@ fn read_failure(code: u16, bytes: &[u8]) -> Fault {
             .map(str::to_owned),
         Err(_err) => None,
     };
+    tracing::warn!(
+        name: "ai_client.anthropic_http_error",
+        status = code,
+        error_type = error_type.as_deref().unwrap_or("none"),
+    );
     Fault::Status { code, error_type }
 }
