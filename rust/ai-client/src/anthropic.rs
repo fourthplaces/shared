@@ -259,7 +259,7 @@ fn user_message(call: &WriteCall, at: usize, text: &str) -> Value {
 /// JSON Schema keywords rejected by Anthropic's GA Structured Outputs and strict tool grammar
 /// compiler (HTTP 400 `invalid_request_error`). Rust `serde` deserialization and caller validation
 /// still enforce every bound locally after decoding.
-const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 15] = [
+const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 16] = [
     "minimum",
     "maximum",
     "exclusiveMinimum",
@@ -275,6 +275,7 @@ const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 15] = [
     "patternProperties",
     "propertyNames",
     "unevaluatedProperties",
+    "unevaluatedItems",
 ];
 
 /// String `format` values accepted by Anthropic's structured output grammar compiler.
@@ -314,6 +315,21 @@ fn node_allows_string(map: &Map<String, Value>) -> bool {
 
 fn sanitize_node(node: &mut Value) {
     let Value::Object(map) = node else { return };
+
+    // Anthropic's grammar compiler rejects `$ref` nodes that carry sibling keywords such as
+    // `description` or `default` (emitted by schemars 1.x for doc-commented enum/struct fields).
+    if let Some(target) = map.remove("$ref") {
+        map.clear();
+        map.insert("$ref".to_owned(), target);
+        return;
+    }
+
+    // Rewrite single-value `const` (emitted by internally-tagged serde enums) to `enum: [v]`.
+    if !map.contains_key("enum") {
+        if let Some(val) = map.remove("const") {
+            map.insert("enum".to_owned(), Value::Array(vec![val]));
+        }
+    }
 
     for key in UNSUPPORTED_SCHEMA_KEYWORDS {
         map.remove(key);
