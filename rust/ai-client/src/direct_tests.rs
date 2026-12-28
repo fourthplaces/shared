@@ -888,3 +888,183 @@ async fn wrong_model_and_invalid_keys_fail_closed_without_leaking_secrets() {
     assert!(!HAIKU_5_5.reported_as("claude-sonnet-5-5"));
     assert!(SONNET_5_5.reported_as("claude-sonnet-5-5-20261001"));
 }
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+enum IndexedDecision {
+    Unresolved,
+    Resolved {
+        candidate_index: usize,
+        quote_index: Option<u32>,
+        /// Field names matching JSON Schema constraint keywords must never be stripped.
+        minimum: u32,
+        maximum: u32,
+    },
+}
+
+static INDEXED_HAIKU: Prompt<Ask, IndexedDecision> =
+    Prompt::new("direct-indexed-haiku", "Pick a candidate.", &[HAIKU_5_5], 256);
+
+fn contains_key_outside_properties(node: &Value, forbidden: &[&str]) -> Option<String> {
+    let Value::Object(map) = node else { return None };
+    for &key in forbidden {
+        if map.contains_key(key) {
+            return Some(key.to_owned());
+        }
+    }
+    for map_key in ["properties", "$defs", "definitions"] {
+        if let Some(Value::Object(entries)) = map.get(map_key) {
+            for sub in entries.values() {
+                if let Some(found) = contains_key_outside_properties(sub, forbidden) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    for single in ["items", "additionalProperties", "not", "if", "then", "else"] {
+        if let Some(sub) = map.get(single) {
+            if let Some(found) = contains_key_outside_properties(sub, forbidden) {
+                return Some(found);
+            }
+        }
+    }
+    for list in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(Value::Array(subs)) = map.get(list) {
+            for sub in subs {
+                if let Some(found) = contains_key_outside_properties(sub, forbidden) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn anthropic_sanitizes_output_and_tool_schemas_without_dropping_property_names() {
+    let raw_schema = crate::schema::sent::<IndexedDecision>();
+    assert_eq!(
+        contains_key_outside_properties(&raw_schema, &["minimum"]),
+        Some("minimum".to_owned()),
+        "schemars emits minimum: 0 for usize/u32 before Anthropic wire sanitization"
+    );
+
+    let openrouter = MockServer::start([]).await;
+    let anthropic = MockServer::start([
+        MockStep::ok(json!({
+            "id": "msg_indexed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [{
+                "type": "text",
+                "text": r#"{"answer":{"decision":"resolved","candidate_index":0,"quote_index":2,"minimum":1,"maximum":5},"declined":null}"#
+            }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 50, "output_tokens": 20 }
+        })),
+    ])
+    .await;
+
+    let ai = test_client(
+        (&openrouter.base_url, Some("sk-or")),
+        None,
+        Some((&anthropic.base_url, "sk-ant")),
+    );
+    let spend = FakeLedger::open().paying();
+
+    let answered = ai
+        .json(&INDEXED_HAIKU, &Ask { question: "which?".into() }, &spend)
+        .await
+        .expect("sanitized schema succeeds");
+    assert_eq!(
+        answered.answer,
+        IndexedDecision::Resolved {
+            candidate_index: 0,
+            quote_index: Some(2),
+            minimum: 1,
+            maximum: 5,
+        }
+    );
+
+    let reqs = anthropic.requests();
+    assert_eq!(reqs.len(), 1);
+    let sent_schema = &reqs[0].body["output_config"]["format"]["schema"];
+    assert_eq!(
+        contains_key_outside_properties(
+            sent_schema,
+            &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "format"],
+        ),
+        None,
+        "Anthropic wire schema must not carry unsupported integer constraints: {sent_schema}"
+    );
+    // Struct fields literally named `minimum` and `maximum` must survive intact.
+    let resolved_props = sent_schema["$defs"]["IndexedDecision"]["anyOf"][1]["properties"]
+        .as_object()
+        .expect("resolved properties object");
+    assert_eq!(resolved_props["candidate_index"], json!({ "type": "integer" }));
+    assert_eq!(resolved_props["quote_index"], json!({ "type": ["integer", "null"] }));
+    assert_eq!(resolved_props["minimum"]["type"], json!("integer"));
+    assert_eq!(resolved_props["maximum"], json!({ "type": "integer" }));
+}
+
+#[test]
+fn anthropic_sanitize_schema_handles_min_items_formats_and_empty_cached_prefix() {
+    let raw = json!({
+        "type": "object",
+        "properties": {
+            "minimum": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 100 },
+            "ratio": { "type": "number", "format": "double", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0, "multipleOf": 0.1 },
+            "one_item": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10, "uniqueItems": true },
+            "two_items": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
+            "created_at": { "type": "string", "format": "date-time" },
+            "custom_fmt": { "type": "string", "format": "custom-bogus" },
+            "nullable_uuid": { "type": ["string", "null"], "format": "uuid" },
+            "bag": { "type": "object", "properties": {}, "required": [], "additionalProperties": false, "minProperties": 1, "maxProperties": 4 }
+        },
+        "required": ["minimum", "ratio", "one_item", "two_items", "created_at", "custom_fmt", "nullable_uuid", "bag"],
+        "additionalProperties": false
+    });
+
+    let clean = crate::anthropic::sanitize_schema(&raw);
+    let props = clean["properties"].as_object().unwrap();
+
+    assert_eq!(props["minimum"], json!({ "type": "integer" }));
+    assert_eq!(props["ratio"], json!({ "type": "number" }));
+    assert_eq!(props["one_item"], json!({ "type": "array", "items": { "type": "string" }, "minItems": 1 }));
+    assert_eq!(props["two_items"], json!({ "type": "array", "items": { "type": "string" } }));
+    assert_eq!(props["created_at"], json!({ "type": "string", "format": "date-time" }));
+    assert_eq!(props["custom_fmt"], json!({ "type": "string" }));
+    assert_eq!(props["nullable_uuid"], json!({ "type": ["string", "null"], "format": "uuid" }));
+    assert_eq!(props["bag"], json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false }));
+
+    // Empty cached_prefix must not emit an empty text block with cache_control (Anthropic 400).
+    let call = crate::vendor::WriteCall {
+        model: HAIKU_5_5,
+        system: "sys".into(),
+        turns: Arc::from([crate::chat::Turn::User { text: "hello".into() }]),
+        max_tokens: 64,
+        schema_name: "empty-prefix",
+        schema: Arc::new(raw),
+        picture: None,
+        cached_prefix: Some(String::new()),
+        repair: None,
+        tools: Some(Arc::new(crate::vendor::Tools {
+            offered: vec![crate::vendor::WireTool {
+                name: "pick".into(),
+                description: "pick index".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "idx": { "type": "integer", "format": "uint", "minimum": 0 } },
+                    "required": ["idx"],
+                    "additionalProperties": false
+                }),
+            }],
+            callable: true,
+        })),
+        input: None,
+    };
+    let encoded: Value = serde_json::from_slice(&crate::anthropic::encode(&call).unwrap()).unwrap();
+    assert_eq!(encoded["messages"][0]["content"], json!("hello"));
+    assert_eq!(encoded["tools"][0]["input_schema"]["properties"]["idx"], json!({ "type": "integer" }));
+}
