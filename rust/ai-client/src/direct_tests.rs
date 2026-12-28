@@ -1194,10 +1194,14 @@ fn openai_and_anthropic_sanitize_ref_siblings_const_and_integer_formats() {
     assert_eq!(
         contains_key_outside_properties(
             &anthropic,
-            &["format", "minimum", "maximum", "const"]
+            &["format", "minimum", "maximum", "default", "const"]
         ),
         None
     );
+    // Literal property names `default` and `format` inside `properties` must be preserved on Anthropic too.
+    let anth_step_props = anthropic["$defs"]["Stage2ProcedureStepDraft"]["properties"].as_object().unwrap();
+    assert!(anth_step_props.contains_key("default"));
+    assert!(anth_step_props.contains_key("format"));
     assert_eq!(
         anthropic["$defs"]["Stage2Part"]["anyOf"][2]["properties"]["op"],
         json!({ "$ref": "#/$defs/CalcOp" })
