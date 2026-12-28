@@ -211,7 +211,11 @@ pub(crate) fn encode(call: &WriteCall) -> Result<Vec<u8>, OurSide> {
         "response_format".to_owned(),
         json!({
             "type": "json_schema",
-            "json_schema": { "name": call.schema_name, "strict": true, "schema": &*call.schema },
+            "json_schema": {
+                "name": call.schema_name,
+                "strict": true,
+                "schema": sanitize_schema(&call.schema),
+            },
         }),
     );
     if let Some(tools) = &call.tools {
@@ -225,7 +229,7 @@ pub(crate) fn encode(call: &WriteCall) -> Result<Vec<u8>, OurSide> {
                         "name": tool.name,
                         "description": tool.description,
                         "strict": true,
-                        "parameters": tool.parameters,
+                        "parameters": sanitize_schema(&tool.parameters),
                     }
                 })
             })
@@ -462,6 +466,87 @@ fn classify(fault: &Fault) -> Ending {
     }
 }
 
+/// JSON Schema keywords rejected by OpenAI's direct `strict: true` structured output and tool
+/// validator (HTTP 400). Rust `serde` deserialization and caller validation still enforce every
+/// bound locally after decoding.
+const UNSUPPORTED_SCHEMA_KEYWORDS: [&str; 19] = [
+    "default",
+    "format",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+    "patternProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+];
+
+const SUBSCHEMA_SINGLE: [&str; 6] = ["items", "additionalProperties", "not", "if", "then", "else"];
+const SUBSCHEMA_LIST: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
+const SUBSCHEMA_MAP: [&str; 3] = ["properties", "$defs", "definitions"];
+
+/// Returns a copy of `schema` stripped of validation keywords and `$ref` siblings rejected by
+/// OpenAI's direct `strict: true` compiler. Walks only JSON Schema subschema positions so object
+/// property names (e.g. a field literally named `"default"` or `"format"`) are never removed.
+pub(crate) fn sanitize_schema(schema: &Value) -> Value {
+    let mut copy = schema.clone();
+    sanitize_node(&mut copy);
+    copy
+}
+
+fn sanitize_node(node: &mut Value) {
+    let Value::Object(map) = node else { return };
+
+    // OpenAI `strict: true` rejects `$ref` nodes with any sibling keyword (e.g. `description`
+    // emitted by schemars 1.x for doc-commented enum/struct fields).
+    if let Some(target) = map.remove("$ref") {
+        map.clear();
+        map.insert("$ref".to_owned(), target);
+        return;
+    }
+
+    // Rewrite single-value `const` (emitted by internally-tagged serde enums) to `enum: [v]`.
+    if !map.contains_key("enum") {
+        if let Some(val) = map.remove("const") {
+            map.insert("enum".to_owned(), Value::Array(vec![val]));
+        }
+    }
+
+    for key in UNSUPPORTED_SCHEMA_KEYWORDS {
+        map.remove(key);
+    }
+
+    for key in SUBSCHEMA_MAP {
+        if let Some(Value::Object(entries)) = map.get_mut(key) {
+            for sub in entries.values_mut() {
+                sanitize_node(sub);
+            }
+        }
+    }
+    for key in SUBSCHEMA_SINGLE {
+        if let Some(sub) = map.get_mut(key) {
+            sanitize_node(sub);
+        }
+    }
+    for key in SUBSCHEMA_LIST {
+        if let Some(Value::Array(subs)) = map.get_mut(key) {
+            for sub in subs {
+                sanitize_node(sub);
+            }
+        }
+    }
+}
+
 /// Reduces a non-2xx reply to status + short machine error tokens (`error.type`, `error.code`).
 /// `error.message` and `error.param` are never kept.
 fn read_failure(code: u16, bytes: &[u8]) -> Fault {
@@ -474,5 +559,11 @@ fn read_failure(code: u16, bytes: &[u8]) -> Fault {
         }
         Err(_err) => (None, None),
     };
+    tracing::warn!(
+        name: "ai_client.openai_http_error",
+        status = code,
+        error_type = error_type.as_deref().unwrap_or("none"),
+        error_code = error_code.as_deref().unwrap_or("none"),
+    );
     Fault::Status { code, error_type, error_code }
 }

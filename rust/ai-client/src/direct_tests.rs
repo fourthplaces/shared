@@ -1068,3 +1068,142 @@ fn anthropic_sanitize_schema_handles_min_items_formats_and_empty_cached_prefix()
     assert_eq!(encoded["messages"][0]["content"], json!("hello"));
     assert_eq!(encoded["tools"][0]["input_schema"]["properties"]["idx"], json!({ "type": "integer" }));
 }
+
+#[test]
+fn openai_and_anthropic_sanitize_ref_siblings_const_and_integer_formats() {
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    enum CalcOp { Add, Sub, Mul, Div, PercentOf, RatioPercent }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Stage2Part {
+        Text { text: String },
+        Figure {
+            /// display
+            display: String,
+            /// quote
+            source_quote: String,
+            /// passage
+            #[serde(default)]
+            passage: Option<String>,
+        },
+        Calculated {
+            /// display
+            display: String,
+            /// Arithmetic operation combining `left_quote` and `right_quote`.
+            op: CalcOp,
+            left_quote: String,
+            #[serde(default)]
+            left_passage: Option<String>,
+            right_quote: String,
+            #[serde(default)]
+            right_passage: Option<String>,
+        },
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct Stage2Sentence {
+        /// paragraph
+        #[serde(default)]
+        paragraph: u8,
+        #[serde(default)]
+        parts: Vec<Stage2Part>,
+        #[serde(default)]
+        passages: Vec<String>,
+        #[serde(default)]
+        thin: bool,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct Stage2ProcedureStepDraft {
+        order: i32,
+        text: String,
+        #[serde(default)]
+        default: String,
+        #[serde(default)]
+        format: String,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct RawEditorialDraft {
+        headline: String,
+        #[serde(default)]
+        sentences: Vec<Stage2Sentence>,
+        #[serde(default)]
+        steps: Vec<Stage2ProcedureStepDraft>,
+    }
+
+    fn assert_no_ref_siblings_or_const(node: &Value) {
+        if let Value::Object(map) = node {
+            if map.contains_key("$ref") {
+                assert_eq!(map.len(), 1, "$ref must not have sibling keys: {node}");
+            }
+            assert!(!map.contains_key("const"), "const must be rewritten to single-element enum: {node}");
+            for (k, v) in map {
+                if k == "properties" || k == "$defs" || k == "definitions" {
+                    if let Value::Object(entries) = v {
+                        for sub in entries.values() {
+                            assert_no_ref_siblings_or_const(sub);
+                        }
+                    }
+                } else if matches!(k.as_str(), "items" | "additionalProperties" | "not" | "if" | "then" | "else") {
+                    assert_no_ref_siblings_or_const(v);
+                } else if matches!(k.as_str(), "anyOf" | "oneOf" | "allOf" | "prefixItems") {
+                    if let Value::Array(subs) = v {
+                        for sub in subs {
+                            assert_no_ref_siblings_or_const(sub);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw = crate::schema::sent::<RawEditorialDraft>();
+    // Confirm the raw schema actually triggers the schemars patterns we guard against.
+    let raw_op = &raw["$defs"]["Stage2Part"]["anyOf"][2]["properties"]["op"];
+    assert!(raw_op.get("$ref").is_some() && raw_op.get("description").is_some());
+    assert!(contains_key_outside_properties(&raw, &["format", "minimum", "maximum", "default", "const"]).is_some());
+
+    let openai = crate::openai::sanitize_schema(&raw);
+    assert_no_ref_siblings_or_const(&openai);
+    assert_eq!(
+        contains_key_outside_properties(
+            &openai,
+            &["format", "minimum", "maximum", "default", "const", "minItems", "maxItems"]
+        ),
+        None
+    );
+    assert_eq!(
+        openai["$defs"]["Stage2Part"]["anyOf"][2]["properties"]["op"],
+        json!({ "$ref": "#/$defs/CalcOp" })
+    );
+    assert_eq!(
+        openai["$defs"]["Stage2Part"]["anyOf"][0]["properties"]["kind"],
+        json!({ "type": "string", "enum": ["text"] })
+    );
+    // Literal property names `default` and `format` inside `properties` must be preserved.
+    let step_props = openai["$defs"]["Stage2ProcedureStepDraft"]["properties"].as_object().unwrap();
+    assert!(step_props.contains_key("default"));
+    assert!(step_props.contains_key("format"));
+    assert_eq!(step_props["order"], json!({ "type": "integer" }));
+
+    let anthropic = crate::anthropic::sanitize_schema(&raw);
+    assert_no_ref_siblings_or_const(&anthropic);
+    assert_eq!(
+        contains_key_outside_properties(
+            &anthropic,
+            &["format", "minimum", "maximum", "const"]
+        ),
+        None
+    );
+    assert_eq!(
+        anthropic["$defs"]["Stage2Part"]["anyOf"][2]["properties"]["op"],
+        json!({ "$ref": "#/$defs/CalcOp" })
+    );
+    assert_eq!(
+        anthropic["$defs"]["Stage2Part"]["anyOf"][0]["properties"]["kind"],
+        json!({ "type": "string", "enum": ["text"] })
+    );
+}
