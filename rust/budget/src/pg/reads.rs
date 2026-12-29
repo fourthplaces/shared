@@ -94,17 +94,28 @@ pub(crate) async fn buckets_on(
     conn: &mut PgConnection,
     over: Counted,
 ) -> Result<Buckets, LedgerFault> {
-    let pred = match &over {
-        Counted::Meter(_) => {
-            "meter IN (WITH RECURSIVE fam AS (
+    let sql = match &over {
+        Counted::Meter(_) => format!(
+            "WITH RECURSIVE fam AS (
                  SELECT meter FROM budget.meter WHERE meter = $1
-                 UNION ALL SELECT m.meter FROM budget.meter m JOIN fam f ON m.parent = f.meter)
-               SELECT meter FROM fam)"
+                 UNION ALL SELECT m.meter FROM budget.meter m JOIN fam f ON m.parent = f.meter
+             ),
+             ids AS MATERIALIZED (
+                 SELECT array_agg(DISTINCT meter) AS arr FROM fam
+             )
+             SELECT {AGGREGATES}
+               FROM budget.reservation_charge r, ids
+              WHERE r.meter IS NOT NULL AND r.meter = ANY(ids.arr)"
+        ),
+        Counted::Allowance(_) => {
+            format!("SELECT {AGGREGATES} FROM budget.reservation_charge WHERE allowance = $1")
         }
-        Counted::Allowance(_) => "allowance = $1",
-        Counted::PayerDay(..) => "payer = $1 AND day = $2",
+        Counted::PayerDay(..) => {
+            format!(
+                "SELECT {AGGREGATES} FROM budget.reservation_charge WHERE payer = $1 AND day = $2"
+            )
+        }
     };
-    let sql = format!("SELECT {AGGREGATES} FROM budget.reservation_charge WHERE {pred}");
     let query = sqlx::query(&sql);
     let query = match over {
         Counted::Meter(m) => query.bind(m.uuid()),
@@ -411,11 +422,18 @@ impl Reader {
             "SELECT (m.meter IS NOT NULL) AS opened, a.*
                FROM unnest($1::uuid[]) WITH ORDINALITY AS k(meter, ord)
                LEFT JOIN budget.meter m ON m.meter = k.meter
-               LEFT JOIN LATERAL (SELECT {AGGREGATES} FROM budget.reservation_charge r
-                                   WHERE r.meter IN (WITH RECURSIVE fam AS (
-                                           SELECT k.meter AS meter
-                                           UNION SELECT m.meter FROM budget.meter m JOIN fam f ON m.parent = f.meter)
-                                         SELECT meter FROM fam)) a ON true
+               LEFT JOIN LATERAL (
+                   WITH RECURSIVE fam AS (
+                       SELECT k.meter AS meter
+                       UNION ALL SELECT c.meter FROM budget.meter c JOIN fam f ON c.parent = f.meter
+                   ),
+                   ids AS MATERIALIZED (
+                       SELECT array_agg(DISTINCT meter) AS arr FROM fam
+                   )
+                   SELECT {AGGREGATES}
+                     FROM budget.reservation_charge r, ids
+                    WHERE r.meter IS NOT NULL AND r.meter = ANY(ids.arr)
+               ) a ON true
               ORDER BY k.ord"
         );
         let rows = sqlx::query(&sql)
@@ -570,17 +588,21 @@ impl Reader {
                 Counted::Meter(m) => {
                     // A cap's counter covers every call through it or any cap below it.
                     let row: Option<(String, String, String, String)> = sqlx::query_as(
-                        "SELECT m.spent_micro_usd::text, m.unconfirmed_micro_usd::text,
+                        "WITH RECURSIVE fam AS (
+                             SELECT meter FROM budget.meter WHERE meter = $1
+                             UNION ALL SELECT child.meter FROM budget.meter child JOIN fam f ON child.parent = f.meter
+                         ),
+                         ids AS MATERIALIZED (
+                             SELECT array_agg(DISTINCT meter) AS arr FROM fam
+                         )
+                         SELECT m.spent_micro_usd::text, m.unconfirmed_micro_usd::text,
                                 r.counted, r.unconfirmed
                            FROM budget.meter m
                            CROSS JOIN (
                                SELECT coalesce(sum(counted_micro_usd), 0)::text AS counted,
                                       coalesce(sum(unconfirmed_micro_usd), 0)::text AS unconfirmed
-                                 FROM budget.reservation_charge
-                                WHERE meter IN (WITH RECURSIVE fam AS (
-                                          SELECT meter FROM budget.meter WHERE meter = $1
-                                          UNION ALL SELECT child.meter FROM budget.meter child JOIN fam f ON child.parent = f.meter)
-                                        SELECT meter FROM fam)
+                                 FROM budget.reservation_charge rc, ids
+                                WHERE rc.meter IS NOT NULL AND rc.meter = ANY(ids.arr)
                            ) r
                           WHERE m.meter = $1",
                     )

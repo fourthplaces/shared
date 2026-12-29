@@ -878,9 +878,19 @@ pub(super) async fn reservation_ids_on(
         "WITH RECURSIVE family AS (
             SELECT meter FROM budget.meter WHERE meter = $1
             UNION ALL SELECT m.meter FROM budget.meter m JOIN family f ON m.parent = f.meter
+         ),
+         ids AS MATERIALIZED (
+            SELECT array_agg(DISTINCT meter) AS arr FROM family
+         ),
+         res AS (
+            SELECT r.id, r.created_at
+              FROM budget.reservation r, ids
+             WHERE r.meter IS NOT NULL AND r.meter = ANY(ids.arr)
          )
-         SELECT r.id FROM family f LEFT JOIN budget.reservation r ON r.meter = f.meter
-         ORDER BY r.created_at, r.id",
+         SELECT res.id
+           FROM (SELECT 1 FROM ids WHERE ids.arr IS NOT NULL) present
+           LEFT JOIN res ON true
+          ORDER BY res.created_at, res.id",
     )
     .bind(meter)
     .fetch_all(pool)
