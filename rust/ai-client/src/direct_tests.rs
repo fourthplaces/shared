@@ -1327,3 +1327,93 @@ async fn direct_anthropic_non_grammar_400_does_not_retry_fallback() {
     assert_eq!(err.trouble(), crate::Trouble::OurSetup);
     assert_eq!(anthropic.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn direct_anthropic_tool_choice_unsupported_falls_back_to_prompt_only_and_caches() {
+    const SONNET_PROMPT: Prompt<Ask, Answer> =
+        Prompt::new("direct-sonnet-prompt-only", "Answer with one word.", &[SONNET_5_5], 64);
+
+    let openrouter = MockServer::start([]).await;
+    let grammar_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or reduce the number of strict tools."
+        }
+    });
+    let tool_choice_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "tool_choice: type \"tool\" and \"any\" are not supported for this model."
+        }
+    });
+    let prompt_ok_1 = json!({
+        "id": "msg_po1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            { "type": "text", "text": "```json\n{\"answer\":{\"word\":\"first\"},\"declined\":null}\n```" }
+        ],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 120, "output_tokens": 40 }
+    });
+    let prompt_ok_2 = json!({
+        "id": "msg_po2",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            { "type": "text", "text": "{\"answer\":{\"word\":\"second\"},\"declined\":null}" }
+        ],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 120, "output_tokens": 40 }
+    });
+
+    let anthropic = MockServer::start([
+        // Call 1 attempt 1: strict output_config hits grammar-too-large 400
+        MockStep::status(StatusCode::BAD_REQUEST, grammar_400),
+        // Call 1 attempt 2: OutputTool hits tool_choice unsupported 400 (as on claude-sonnet-5-5)
+        MockStep::status(StatusCode::BAD_REQUEST, tool_choice_400),
+        // Call 1 attempt 3: PromptOnly succeeds (fenced JSON stripped cleanly)
+        MockStep::ok(prompt_ok_1),
+        // Call 2: cached PromptOnly skips BOTH 400s and succeeds in 1 request
+        MockStep::ok(prompt_ok_2),
+    ])
+    .await;
+
+    let ai = test_client(
+        (&openrouter.base_url, Some("sk-or-unused")),
+        None,
+        Some((&anthropic.base_url, "sk-ant-secret")),
+    );
+    let ledger = FakeLedger::open();
+    let spend = ledger.paying();
+
+    let first = ai
+        .json(&SONNET_PROMPT, &Ask { question: "One?".into() }, &spend)
+        .await
+        .expect("tool_choice unsupported must fall back to PromptOnly");
+    assert_eq!(first.answer, Answer { word: "first".into() });
+    assert_eq!(first.answered_by, SONNET_5_5);
+
+    let second = ai
+        .json(&SONNET_PROMPT, &Ask { question: "Two?".into() }, &spend)
+        .await
+        .expect("cached PromptOnly must skip straight to prompt-schema mode");
+    assert_eq!(second.answer, Answer { word: "second".into() });
+
+    let reqs = anthropic.requests();
+    assert_eq!(reqs.len(), 4, "call 1 = strict 400 + output_tool 400 + prompt_only 200; call 2 = direct prompt_only 200");
+    assert!(reqs[0].body.get("output_config").is_some());
+    assert_eq!(reqs[1].body["tool_choice"], json!({ "type": "tool", "name": "__ai_client_output" }));
+
+    for req in [&reqs[2], &reqs[3]] {
+        assert!(req.body.get("output_config").is_none());
+        assert!(req.body.get("tools").is_none());
+        assert!(req.body.get("tool_choice").is_none());
+        let sys = req.body["system"].as_str().expect("system prompt string");
+        assert!(sys.contains("Reply with ONLY a single raw JSON object"), "PromptOnly must embed schema instruction in system");
+    }
+}
