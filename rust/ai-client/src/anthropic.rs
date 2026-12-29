@@ -4,7 +4,7 @@
 //! creation and cache read tokens) rather than a dollar figure, so cost settles as `Bill::listed`
 //! (`CallCost::at_price`) from `models.rs`'s single price table.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +36,8 @@ enum WireMode {
     /// Non-strict forced single-tool fallback (`__ai_client_output`) used automatically when
     /// Anthropic's grammar compiler rejects a schema as too large (`400 schema_too_complex`).
     OutputTool,
-    /// Non-strict multi-tool + prompt-schema fallback when caller tools were already present.
+    /// Non-strict prompt-schema fallback used when caller tools are already present or when the
+    /// target model rejects forced `tool_choice` (`400 tool_choice_unsupported`).
     PromptOnly,
 }
 
@@ -80,10 +81,11 @@ struct Transport {
 pub(crate) struct Anthropic {
     setup: Result<Transport, OurSide>,
     base_url: String,
-    /// Bounded cache of request schema hashes that Anthropic's strict CFG grammar compiler
-    /// rejected with HTTP 400 `schema_too_complex`, so subsequent calls skip straight to the
-    /// non-strict fallback without paying an extra 400 round-trip.
-    grammar_fallback_cache: Mutex<HashSet<u64>>,
+    /// Bounded cache of `(model, schema)` hashes that Anthropic's strict CFG grammar compiler
+    /// rejected with HTTP 400 `schema_too_complex`, mapped to the non-strict fallback mode
+    /// (`OutputTool` or `PromptOnly`) so subsequent calls skip straight to the working wire mode
+    /// without paying extra 400 round-trips.
+    grammar_fallback_cache: Mutex<HashMap<u64, WireMode>>,
 }
 
 impl Anthropic {
@@ -105,7 +107,7 @@ impl Anthropic {
         Anthropic {
             setup,
             base_url: DEFAULT_BASE_URL.to_owned(),
-            grammar_fallback_cache: Mutex::new(HashSet::new()),
+            grammar_fallback_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -119,22 +121,90 @@ impl Anthropic {
         format!("{}/messages", self.base_url)
     }
 
-    fn is_grammar_fallback_cached(&self, key: u64) -> bool {
+    fn cached_grammar_fallback(&self, key: u64) -> Option<WireMode> {
         self.grammar_fallback_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key)
+            .get(&key)
+            .copied()
     }
 
-    fn record_grammar_fallback(&self, key: u64) {
+    fn record_grammar_fallback(&self, key: u64, mode: WireMode) {
         let mut cache = self
             .grammar_fallback_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= MAX_FALLBACK_CACHE_ENTRIES {
+        if cache.len() >= MAX_FALLBACK_CACHE_ENTRIES && !cache.contains_key(&key) {
             cache.clear();
         }
-        cache.insert(key);
+        cache.insert(key, mode);
+    }
+
+    async fn send_grammar_fallback(
+        &self,
+        transport: &Transport,
+        model: Model,
+        body: &[u8],
+        cache_key: Option<u64>,
+        prefer_prompt_only: bool,
+        log_fallback: bool,
+    ) -> Option<Result<WriteReply, Fault>> {
+        let (fallback_body, mode) = rewrite_without_strict_grammar(body, prefer_prompt_only)?;
+        if let Some(key) = cache_key {
+            self.record_grammar_fallback(key, mode);
+        }
+        if log_fallback {
+            tracing::info!(
+                name: "ai_client.anthropic_grammar_fallback",
+                mode = mode.as_str(),
+            );
+        }
+        let url = self.messages_url();
+        let headers = [
+            ("x-api-key", transport.api_key.clone()),
+            ("anthropic-version", transport.version.clone()),
+        ];
+        let (fb_code, fb_bytes) =
+            match http::post_headers(&transport.client, &url, &headers, fallback_body).await {
+                Ok(resp) => resp,
+                Err(err) => return Some(Err(err.into())),
+            };
+        if (200..300).contains(&fb_code) {
+            return Some(read_reply_for_mode(model, &fb_bytes, mode));
+        }
+
+        let fb_fault = read_failure(fb_code, &fb_bytes);
+        if mode == WireMode::OutputTool
+            && matches!(
+                fb_fault,
+                Fault::Status {
+                    code: 400,
+                    hint: "tool_choice_unsupported",
+                    ..
+                }
+            )
+        {
+            if let Some((prompt_body, prompt_mode)) = rewrite_without_strict_grammar(body, true) {
+                if let Some(key) = cache_key {
+                    self.record_grammar_fallback(key, prompt_mode);
+                }
+                tracing::info!(
+                    name: "ai_client.anthropic_grammar_fallback",
+                    mode = prompt_mode.as_str(),
+                );
+                let (p_code, p_bytes) =
+                    match http::post_headers(&transport.client, &url, &headers, prompt_body).await {
+                        Ok(resp) => resp,
+                        Err(err) => return Some(Err(err.into())),
+                    };
+                return Some(if (200..300).contains(&p_code) {
+                    read_reply_for_mode(model, &p_bytes, prompt_mode)
+                } else {
+                    Err(read_failure(p_code, &p_bytes))
+                });
+            }
+        }
+        Some(Err(fb_fault))
     }
 
     async fn exchange(&self, model: Model, body: Vec<u8>) -> Result<WriteReply, Fault> {
@@ -142,28 +212,30 @@ impl Anthropic {
             Ok(t) => t,
             Err(why) => return Err(Fault::NotSent(*why)),
         };
+
+        let cache_key = grammar_cache_key(&body);
+        if let Some(cached_mode) = cache_key.and_then(|key| self.cached_grammar_fallback(key)) {
+            let prefer_prompt_only = cached_mode == WireMode::PromptOnly;
+            if let Some(result) = self
+                .send_grammar_fallback(
+                    transport,
+                    model,
+                    &body,
+                    cache_key,
+                    prefer_prompt_only,
+                    false,
+                )
+                .await
+            {
+                return result;
+            }
+        }
+
         let url = self.messages_url();
         let headers = [
             ("x-api-key", transport.api_key.clone()),
             ("anthropic-version", transport.version.clone()),
         ];
-
-        let cache_key = grammar_cache_key(&body);
-        if let Some(key) = cache_key {
-            if self.is_grammar_fallback_cached(key) {
-                if let Some((fallback_body, mode)) = rewrite_without_strict_grammar(&body) {
-                    let (code, bytes) =
-                        http::post_headers(&transport.client, &url, &headers, fallback_body)
-                            .await?;
-                    return if (200..300).contains(&code) {
-                        read_reply_for_mode(model, &bytes, mode)
-                    } else {
-                        Err(read_failure(code, &bytes))
-                    };
-                }
-            }
-        }
-
         let (code, bytes) =
             http::post_headers(&transport.client, &url, &headers, body.clone()).await?;
         if (200..300).contains(&code) {
@@ -179,21 +251,11 @@ impl Anthropic {
                 ..
             }
         ) {
-            if let Some((fallback_body, mode)) = rewrite_without_strict_grammar(&body) {
-                if let Some(key) = cache_key {
-                    self.record_grammar_fallback(key);
-                }
-                tracing::info!(
-                    name: "ai_client.anthropic_grammar_fallback",
-                    mode = mode.as_str(),
-                );
-                let (fb_code, fb_bytes) =
-                    http::post_headers(&transport.client, &url, &headers, fallback_body).await?;
-                return if (200..300).contains(&fb_code) {
-                    read_reply_for_mode(model, &fb_bytes, mode)
-                } else {
-                    Err(read_failure(fb_code, &fb_bytes))
-                };
+            if let Some(result) = self
+                .send_grammar_fallback(transport, model, &body, cache_key, false, true)
+                .await
+            {
+                return result;
             }
         }
         Err(fault)
@@ -506,6 +568,9 @@ fn grammar_cache_key(body_bytes: &[u8]) -> Option<u64> {
         return None;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(model) = obj.get("model").and_then(Value::as_str) {
+        model.hash(&mut hasher);
+    }
     if let Some(oc) = output_config {
         oc.to_string().hash(&mut hasher);
     }
@@ -518,11 +583,15 @@ fn grammar_cache_key(body_bytes: &[u8]) -> Option<u64> {
 /// Rewrites an encoded Anthropic Messages request that exceeded the strict CFG grammar compiler's
 /// size limit so it bypasses strict grammar compilation while `ai-client` still validates 100% of
 /// the returned JSON locally against the declared schema:
-/// - No caller tools: replaces `output_config` with a single non-strict forced tool
-///   (`__ai_client_output`) whose `input_schema` is the exact sanitized schema.
-/// - Caller tools present: drops `output_config` and `strict: true` from tools, and appends the
-///   schema instruction to `system` so non-tool answers still emit raw JSON.
-fn rewrite_without_strict_grammar(body_bytes: &[u8]) -> Option<(Vec<u8>, WireMode)> {
+/// - No caller tools and `!prefer_prompt_only`: replaces `output_config` with a single non-strict
+///   forced tool (`__ai_client_output`) whose `input_schema` is the exact sanitized schema.
+/// - Caller tools present, or `prefer_prompt_only` (for models such as `claude-sonnet-5-5` that
+///   reject forced `tool_choice: { type: "tool" }`): drops `output_config` and `strict: true`
+///   from tools, and appends the schema instruction to `system` so answers emit raw JSON.
+fn rewrite_without_strict_grammar(
+    body_bytes: &[u8],
+    prefer_prompt_only: bool,
+) -> Option<(Vec<u8>, WireMode)> {
     let Value::Object(mut obj) = serde_json::from_slice::<Value>(body_bytes).ok()? else {
         return None;
     };
@@ -546,7 +615,7 @@ fn rewrite_without_strict_grammar(body_bytes: &[u8]) -> Option<(Vec<u8>, WireMod
         _ => false,
     };
 
-    if !has_caller_tools {
+    if !has_caller_tools && !prefer_prompt_only {
         let schema = output_schema?;
         obj.insert(
             "tools".to_owned(),
@@ -568,9 +637,15 @@ fn rewrite_without_strict_grammar(body_bytes: &[u8]) -> Option<(Vec<u8>, WireMod
         return None;
     }
     if let Some(schema) = output_schema {
-        let instruction = format!(
-            "\n\nWhen giving your final response without calling a tool, reply with ONLY a single raw JSON object (no markdown code fences or prose) matching this JSON Schema:\n{schema}"
-        );
+        let instruction = if has_caller_tools {
+            format!(
+                "\n\nWhen giving your final response without calling a tool, reply with ONLY a single raw JSON object (no markdown code fences or prose) matching this JSON Schema:\n{schema}"
+            )
+        } else {
+            format!(
+                "\n\nReply with ONLY a single raw JSON object (no markdown code fences or prose) matching this JSON Schema:\n{schema}"
+            )
+        };
         match obj.get_mut("system") {
             Some(Value::String(sys)) => sys.push_str(&instruction),
             _ => {
@@ -790,6 +865,8 @@ fn classify_error_hint(message: Option<&str>) -> &'static str {
         "output_config"
     } else if lower.contains("schema") || lower.contains("$ref") || lower.contains("additionalproperties") {
         "schema_invalid"
+    } else if lower.contains("tool_choice") {
+        "tool_choice_unsupported"
     } else if lower.contains("model") {
         "model_invalid"
     } else if lower.contains("max_tokens") {
