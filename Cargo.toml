@@ -12,6 +12,7 @@ members = [
     "rust/durable/derive",
     "rust/keyframe",
     "rust/live-view",
+    "rust/os-cage",
     "rust/places",
     "rust/surface-stream",
     "rust/trace-export",

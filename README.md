@@ -13,6 +13,7 @@ Shared, domain-free libraries used across Fourth Places repositories (`rootsigna
   - [`rust/durable`](rust/durable/README.md) (+ [`rust/durable/derive`](rust/durable/derive/README.md)) — crash-recoverable journaled event execution, event-tree settlement, and replay across PostgreSQL, SQLite, and in-memory stores
   - [`rust/keyframe`](rust/keyframe/README.md) — domain-free anchored keyframes, non-collapsing locked invariants, signed decisions, and starvation-proof capacity-bounded window selection for append-only streams
   - [`rust/live-view`](rust/live-view/README.md) — live snapshot + patch stream protocol (Rust host, structural codecs, `project`/`proxy`, and optional `axum` HTTP/SSE delivery adapter)
+  - [`rust/os-cage`](rust/os-cage/README.md) — zero-dependency, zero-`unsafe` OS-kernel subprocess caging primitives (Seatbelt SBPL escaping, Linux `bwrap` PID-ns probe, ambient-secret env scrubbing, short `0700` tmpdirs, process-group teardown)
   - [`rust/surface-stream`](rust/surface-stream/README.md) — zero-dependency 12-byte binary WebSocket surface stream wire codec + embedded macOS `SurfaceStreamCore.swift`
   - [`rust/trace-export`](rust/trace-export/README.md) — timing-only OTLP/HTTP protobuf `tracing` span exporter with strict crate allowlisting and loss accounting
 - [`swift/`](swift/README.md) — dependency-free Apple platform sources

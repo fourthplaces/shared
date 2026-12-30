@@ -1,0 +1,17 @@
+[package]
+name = "os-cage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+description = "Zero-dependency, zero-unsafe OS-kernel subprocess caging primitives (Seatbelt SBPL escaping, Linux bwrap Firecracker/PID-ns probing, ambient secret env scrubbing, short 0700 tmpdirs, and process-group teardown)."
+
+[lib]
+name = "os_cage"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
