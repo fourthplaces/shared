@@ -32,10 +32,10 @@ const SECRET_SUBSTRINGS: &[&str] = &[
     "ACCESS_KEY",
     "CREDENTIAL",
     "COOKIE",
-    "AUTH",
+    "AUTHORIZATION",
 ];
 
-const SECRET_SUFFIXES: &[&str] = &["_KEY", "_BEARER"];
+const SECRET_SUFFIXES: &[&str] = &["_KEY", "_BEARER", "_AUTH"];
 
 /// Returns `true` for ambient host environment variable names that likely carry credentials,
 /// API keys, or cloud/VCS tokens.
@@ -160,6 +160,7 @@ mod tests {
         assert!(!is_ambient_secret_env_key("PATH"));
         assert!(!is_ambient_secret_env_key("CARGO_TARGET_DIR"));
         assert!(!is_ambient_secret_env_key("LANG"));
+        assert!(!is_ambient_secret_env_key("SSH_AUTH_SOCK"));
     }
 
     #[test]
