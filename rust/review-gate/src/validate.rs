@@ -34,11 +34,30 @@ pub fn validate_response(
     gate: &ReviewGate,
     resp: &GateResponse,
 ) -> Result<(), ReviewGateError> {
+    validate_response_at(gate, resp, resp.decided_at)
+}
+
+/// Validates a [`GateResponse`] against its [`ReviewGate`] at caller-supplied epoch `now_secs`,
+/// enforcing `expires_at`, exact `gate_id`, constant-time `expected_digest`, `allow_revise`,
+/// and field schemas.
+pub fn validate_response_at(
+    gate: &ReviewGate,
+    resp: &GateResponse,
+    now_secs: u64,
+) -> Result<(), ReviewGateError> {
     if resp.gate_id != gate.id {
         return Err(ReviewGateError::GateIdMismatch {
             expected: gate.id.clone(),
             actual: resp.gate_id.clone(),
         });
+    }
+    if let Some(exp) = gate.expires_at {
+        if now_secs > exp {
+            return Err(ReviewGateError::Expired {
+                expires_at: exp,
+                now: now_secs,
+            });
+        }
     }
     let actual_digest = canonical_digest(gate);
     if !constant_time_str_eq(&resp.expected_digest, &actual_digest) {
@@ -50,6 +69,18 @@ pub fn validate_response(
         let fid = field.id();
         if schema_by_id.insert(fid, field).is_some() {
             return Err(ReviewGateError::DuplicateFieldId(fid.to_string()));
+        }
+    }
+
+    if let Some(ref note) = resp.revise_note {
+        if !gate.allow_revise {
+            return Err(ReviewGateError::ReviseNotAllowed);
+        }
+        if note.trim().is_empty() {
+            return Err(ReviewGateError::EmptyReviseNote);
+        }
+        if !resp.approved {
+            return Ok(());
         }
     }
 
@@ -223,7 +254,8 @@ mod tests {
             ],
             approve_label: "Submit to Portal".into(),
             cancel_label: "Cancel".into(),
-            expires_at: None,
+            allow_revise: true,
+            expires_at: Some(500),
         }
     }
 
@@ -245,11 +277,34 @@ mod tests {
             gate_id: "gate-42".into(),
             expected_digest: digest.clone(),
             approved: true,
+            revise_note: None,
             values: values.clone(),
             responder: "owner".into(),
             decided_at: 100,
         };
         assert!(validate_response(&gate, &ok_resp).is_ok());
+
+        // Expired gate fails closed!
+        assert_eq!(
+            validate_response_at(&gate, &ok_resp, 501),
+            Err(ReviewGateError::Expired {
+                expires_at: 500,
+                now: 501
+            })
+        );
+
+        // Revise outcome succeeds without requiring approval form fields!
+        let rev_resp = GateResponse {
+            gate_id: "gate-42".into(),
+            expected_digest: digest.clone(),
+            approved: false,
+            revise_note: Some("Ask for next week instead".into()),
+            values: BTreeMap::new(),
+            responder: "owner".into(),
+            decided_at: 120,
+        };
+        assert!(rev_resp.is_revise());
+        assert!(validate_response_at(&gate, &rev_resp, 120).is_ok());
 
         // Bait-and-switch mutation of locked artifact breaks digest!
         let mut mutated = gate.clone();
@@ -299,6 +354,7 @@ mod tests {
             inputs: vec![],
             approve_label: "Merge".into(),
             cancel_label: "Cancel".into(),
+            allow_revise: false,
             expires_at: None,
         };
         assert_eq!(

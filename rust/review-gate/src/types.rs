@@ -134,6 +134,8 @@ pub struct ReviewGate {
     pub approve_label: String,
     #[serde(default = "default_cancel_label")]
     pub cancel_label: String,
+    #[serde(default)]
+    pub allow_revise: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
 }
@@ -152,12 +154,25 @@ pub struct GateResponse {
     pub gate_id: String,
     pub expected_digest: String,
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise_note: Option<String>,
     #[serde(default)]
     pub values: BTreeMap<String, InputValue>,
     #[serde(default)]
     pub responder: String,
     #[serde(default)]
     pub decided_at: u64,
+}
+
+impl GateResponse {
+    /// Returns `true` when the human requested a revision rather than approving or cancelling.
+    pub fn is_revise(&self) -> bool {
+        !self.approved
+            && self
+                .revise_note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 /// Recommended transport-blind UX rendering mode derived directly from a [`ReviewGate`].
@@ -201,4 +216,10 @@ pub enum ReviewGateError {
         max: usize,
         actual: usize,
     },
+    #[error("gate expired at epoch {expires_at} (current epoch {now})")]
+    Expired { expires_at: u64, now: u64 },
+    #[error("revision requested on a gate that does not allow revisions")]
+    ReviseNotAllowed,
+    #[error("revise_note cannot be empty when requesting changes")]
+    EmptyReviseNote,
 }

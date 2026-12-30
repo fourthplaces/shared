@@ -19,6 +19,7 @@ pub fn canonical_digest(gate: &ReviewGate) -> String {
         "inputs": gate.inputs,
         "approve_label": gate.approve_label,
         "cancel_label": gate.cancel_label,
+        "allow_revise": gate.allow_revise,
     });
     let mut buf = Vec::with_capacity(512);
     write_canonical_json(&val, &mut buf);

@@ -15,4 +15,4 @@ pub use types::{
     GateResponse, InputField, InputOption, InputValue, ReviewArtifact, ReviewGate,
     ReviewGateError, SurfacePresentation,
 };
-pub use validate::{classify_presentation, validate_response};
+pub use validate::{classify_presentation, validate_response, validate_response_at};

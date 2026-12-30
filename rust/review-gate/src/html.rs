@@ -208,27 +208,50 @@ pub fn render_gate_html(
     }
 
     if let Some(decided) = already_decided {
-        let state = if decided.approved {
-            "Approved"
+        let (state, cls) = if decided.approved {
+            ("Approved", "ok")
+        } else if decided.is_revise() {
+            ("Revision Requested", "ok")
         } else {
-            "Cancelled"
+            ("Cancelled", "err")
         };
-        let cls = if decided.approved { "ok" } else { "err" };
         pushf!(
             &mut html,
             "<div class=\"card\"><h2>Decision Recorded</h2>\
-             <p class=\"status {cls}\">{state} by {}</p></div>",
+             <p class=\"status {cls}\">{state} by {}</p>",
             escape_html(&decided.responder)
         );
+        if let Some(ref note) = decided.revise_note {
+            pushf!(
+                &mut html,
+                "<pre class=\"md\">{}</pre>",
+                escape_html(note)
+            );
+        }
+        html.push_str("</div>");
     } else {
         html.push_str("<div class=\"card\" id=\"decision-card\"><h2>Your Decision</h2>");
         for field in &gate.inputs {
             render_input_field(&mut html, field);
         }
+        if gate.allow_revise {
+            html.push_str(
+                "<div class=\"field\" style=\"margin-top:12px;padding-top:12px;border-top:1px solid var(--border)\">\
+                 <label class=\"lbl\" for=\"revise_note\">Request changes (optional steer note)</label>\
+                 <input type=\"text\" id=\"revise_note\" placeholder=\"e.g. Ask for next week instead\">\
+                 </div>",
+            );
+        }
+        let revise_btn = if gate.allow_revise {
+            "<button type=\"button\" style=\"background:var(--warn);color:#fff\" id=\"btn-revise\">Request Changes</button>"
+        } else {
+            ""
+        };
         pushf!(
             &mut html,
             "<div class=\"actions\">\
              <button type=\"button\" class=\"approve\" id=\"btn-approve\">{}</button>\
+             {revise_btn}\
              <button type=\"button\" class=\"cancel\" id=\"btn-cancel\">{}</button>\
              </div><div class=\"status\" id=\"status\"></div></div>",
             escape_html(&gate.approve_label),
@@ -251,7 +274,7 @@ pub fn render_gate_html(
                history.replaceState(null,'',location.pathname+location.search);\
              }}\
              if(!token){{try{{token=sessionStorage.getItem('ptz_gate_token')||'';}}catch(_){{}}}}\
-             if(token){{try{{sessionStorage.setItem('ptz_gate_token',token);}}catch(_){{}}}}\
+             if(token&&!token.startsWith('ptz_gate_')){{try{{sessionStorage.setItem('ptz_gate_token',token);}}catch(_){{}}}}\
              function collectValues(){{\
                const out={{}};\
                for(const f of FIELDS){{\
@@ -269,31 +292,37 @@ pub fn render_gate_html(
                }}\
                return out;\
              }}\
-             async function submitDecision(approved){{\
+             function setBtns(dis){{\
+               ['btn-approve','btn-revise','btn-cancel'].forEach(id=>{{const b=document.getElementById(id);if(b)b.disabled=dis;}});\
+             }}\
+             async function submitDecision(approved,reviseNote){{\
                const st=document.getElementById('status');\
-               if(!token){{token=prompt('Enter Hub bearer token to sign this decision:')||'';if(token){{try{{sessionStorage.setItem('ptz_gate_token',token);}}catch(_){{}}}}}}\
+               if(reviseNote!==null&&!reviseNote.trim()){{st.className='status err';st.textContent='Enter a short note describing what to revise.';return;}}\
+               if(!token){{token=prompt('Enter Hub bearer token to sign this decision:')||'';if(token&&!token.startsWith('ptz_gate_')){{try{{sessionStorage.setItem('ptz_gate_token',token);}}catch(_){{}}}}}}\
                if(!token){{st.className='status err';st.textContent='Bearer token required.';return;}}\
-               document.getElementById('btn-approve').disabled=true;\
-               document.getElementById('btn-cancel').disabled=true;\
+               setBtns(true);\
                st.className='status';st.textContent='Submitting…';\
                try{{\
+                 const payload={{gate_id:GATE_ID,expected_digest:DIGEST,approved,values:approved?collectValues():{{}}}};\
+                 if(reviseNote!==null)payload.revise_note=reviseNote.trim();\
                  const res=await fetch(ENDPOINT,{{\
                    method:'POST',\
                    headers:{{'Content-Type':'application/json','Authorization':'Bearer '+token}},\
-                   body:JSON.stringify({{gate_id:GATE_ID,expected_digest:DIGEST,approved,values:approved?collectValues():{{}}}})\
+                   body:JSON.stringify(payload)\
                  }});\
                  const body=await res.json().catch(()=>({{}}));\
                  if(!res.ok)throw new Error(body.error||('HTTP '+res.status));\
                  st.className='status ok';\
-                 st.textContent=body.summary||(approved?'Approved & executed.':'Cancelled.');\
+                 st.textContent=body.summary||(approved?'Approved & executed.':(reviseNote?'Revision requested.':'Cancelled.'));\
                }}catch(e){{\
                  st.className='status err';st.textContent='Error: '+(e.message||e);\
-                 document.getElementById('btn-approve').disabled=false;\
-                 document.getElementById('btn-cancel').disabled=false;\
+                 setBtns(false);\
                }}\
              }}\
-             document.getElementById('btn-approve').addEventListener('click',()=>submitDecision(true));\
-             document.getElementById('btn-cancel').addEventListener('click',()=>submitDecision(false));\
+             document.getElementById('btn-approve').addEventListener('click',()=>submitDecision(true,null));\
+             document.getElementById('btn-cancel').addEventListener('click',()=>submitDecision(false,null));\
+             const rb=document.getElementById('btn-revise');\
+             if(rb)rb.addEventListener('click',()=>{{const el=document.getElementById('revise_note');submitDecision(false,el?el.value:'');}});\
              }})();</script>"
         );
     }
@@ -478,6 +507,7 @@ mod tests {
             inputs: vec![],
             approve_label: "Approve".into(),
             cancel_label: "Cancel".into(),
+            allow_revise: false,
             expires_at: None,
         };
         let rendered = render_gate_html(&gate, "/api/gates/g-xss/decide", None);
