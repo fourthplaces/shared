@@ -8,6 +8,9 @@ use crate::types::{
 
 /// Classifies the sharpest UX presentation for a [`ReviewGate`] across Slack, TUI, and Web.
 pub fn classify_presentation(gate: &ReviewGate) -> SurfacePresentation {
+    if gate.hands_on_only {
+        return SurfacePresentation::WebReviewPage;
+    }
     let has_heavy_artifact = gate.artifacts.iter().any(|a| match a {
         ReviewArtifact::SandboxedHtml { .. } | ReviewArtifact::Media { .. } => true,
         ReviewArtifact::Markdown { body, .. } => body.len() > 800,
@@ -86,6 +89,9 @@ pub fn validate_response_at(
 
     if !resp.approved {
         return Ok(());
+    }
+    if gate.hands_on_only {
+        return Err(ReviewGateError::HandsOnRequired);
     }
 
     for k in resp.values.keys() {
@@ -255,6 +261,7 @@ mod tests {
             approve_label: "Submit to Portal".into(),
             cancel_label: "Cancel".into(),
             allow_revise: true,
+            hands_on_only: false,
             expires_at: Some(500),
         }
     }
@@ -355,11 +362,32 @@ mod tests {
             approve_label: "Merge".into(),
             cancel_label: "Cancel".into(),
             allow_revise: false,
+            hands_on_only: false,
             expires_at: None,
         };
         assert_eq!(
             classify_presentation(&confirm),
             SurfacePresentation::InlineConfirm
+        );
+
+        let mut hands_on = confirm.clone();
+        hands_on.hands_on_only = true;
+        assert_eq!(
+            classify_presentation(&hands_on),
+            SurfacePresentation::WebReviewPage
+        );
+        let ho_resp = GateResponse {
+            gate_id: hands_on.id.clone(),
+            expected_digest: canonical_digest(&hands_on),
+            approved: true,
+            revise_note: None,
+            values: BTreeMap::new(),
+            responder: "owner".into(),
+            decided_at: 100,
+        };
+        assert_eq!(
+            validate_response_at(&hands_on, &ho_resp, 100),
+            Err(ReviewGateError::HandsOnRequired)
         );
 
         let mut single = confirm;

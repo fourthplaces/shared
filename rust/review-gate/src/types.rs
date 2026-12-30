@@ -136,6 +136,8 @@ pub struct ReviewGate {
     pub cancel_label: String,
     #[serde(default)]
     pub allow_revise: bool,
+    #[serde(default)]
+    pub hands_on_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
 }
@@ -222,4 +224,6 @@ pub enum ReviewGateError {
     ReviseNotAllowed,
     #[error("revise_note cannot be empty when requesting changes")]
     EmptyReviseNote,
+    #[error("gate requires direct hands-on completion (remote approve disabled)")]
+    HandsOnRequired,
 }

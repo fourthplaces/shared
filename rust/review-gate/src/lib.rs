@@ -10,7 +10,10 @@ mod types;
 mod validate;
 
 pub use digest::{canonical_digest, constant_time_str_eq};
-pub use html::{escape_html, is_safe_media_uri, render_gate_html, render_gates_inbox_html, GateInboxRow};
+pub use html::{
+    escape_html, is_safe_media_uri, render_gate_html, render_gate_html_with_nonce,
+    render_gates_inbox_html, render_safe_markdown, GateInboxRow,
+};
 pub use types::{
     GateResponse, InputField, InputOption, InputValue, ReviewArtifact, ReviewGate,
     ReviewGateError, SurfacePresentation,

@@ -53,6 +53,156 @@ pub fn is_safe_media_uri(uri: &str) -> bool {
         || low.starts_with("data:image/gif;base64,")
 }
 
+const SANDBOX_SRCDOC_CSP: &str =
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">";
+
+/// Renders a safe, zero-dependency subset of Markdown (`#` headings, `-`/`*` lists, fenced code
+/// blocks, paragraphs, inline `` `code` ``, `**bold**`, `*italic*`). All input is HTML-escaped
+/// before formatting so raw HTML and `javascript:` links can never pass through.
+pub fn render_safe_markdown(md: &str) -> String {
+    let mut out = String::with_capacity(md.len().saturating_add(64));
+    let mut in_code = false;
+    let mut in_list = false;
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            if in_list {
+                out.push_str("</ul>");
+                in_list = false;
+            }
+            if in_code {
+                out.push_str("</code></pre>");
+                in_code = false;
+            } else {
+                out.push_str("<pre class=\"md\"><code>");
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            out.push_str(&escape_html(raw_line));
+            out.push('\n');
+            continue;
+        }
+        if trimmed.is_empty() {
+            if in_list {
+                out.push_str("</ul>");
+                in_list = false;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            if !in_list {
+                out.push_str("<ul>");
+                in_list = true;
+            }
+            pushf!(&mut out, "<li>{}</li>", render_inline_md(rest));
+            continue;
+        }
+        if in_list {
+            out.push_str("</ul>");
+            in_list = false;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            pushf!(&mut out, "<h4>{}</h4>", render_inline_md(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            pushf!(&mut out, "<h3>{}</h3>", render_inline_md(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            pushf!(&mut out, "<h3>{}</h3>", render_inline_md(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("> ") {
+            pushf!(
+                &mut out,
+                "<blockquote>{}</blockquote>",
+                render_inline_md(rest)
+            );
+        } else {
+            pushf!(&mut out, "<p>{}</p>", render_inline_md(trimmed));
+        }
+    }
+    if in_code {
+        out.push_str("</code></pre>");
+    }
+    if in_list {
+        out.push_str("</ul>");
+    }
+    out
+}
+
+fn render_inline_md(line: &str) -> String {
+    // Escape HTML FIRST so no untrusted tags/attributes can ever be injected.
+    let escaped = escape_html(line);
+    let chars: Vec<char> = escaped.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(escaped.len().saturating_add(16));
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars.get(i).copied().unwrap_or_default();
+        if ch == '`' {
+            if let Some(end) = find_next_char(&chars, i + 1, '`') {
+                out.push_str("<code>");
+                for &c in chars.get(i + 1..end).unwrap_or(&[]) {
+                    out.push(c);
+                }
+                out.push_str("</code>");
+                i = end + 1;
+                continue;
+            }
+        }
+        if ch == '*' && chars.get(i + 1).copied() == Some('*') {
+            if let Some(end) = find_next_double(&chars, i + 2, '*') {
+                out.push_str("<strong>");
+                for &c in chars.get(i + 2..end).unwrap_or(&[]) {
+                    out.push(c);
+                }
+                out.push_str("</strong>");
+                i = end + 2;
+                continue;
+            }
+        }
+        if ch == '*' {
+            if let Some(end) = find_next_char(&chars, i + 1, '*') {
+                if end > i + 1 {
+                    out.push_str("<em>");
+                    for &c in chars.get(i + 1..end).unwrap_or(&[]) {
+                        out.push(c);
+                    }
+                    out.push_str("</em>");
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn find_next_char(chars: &[char], start: usize, needle: char) -> Option<usize> {
+    let mut idx = start;
+    while let Some(&c) = chars.get(idx) {
+        if c == needle {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn find_next_double(chars: &[char], start: usize, needle: char) -> Option<usize> {
+    let mut idx = start;
+    while let Some(&c) = chars.get(idx) {
+        if c == needle && chars.get(idx + 1).copied() == Some(needle) && idx > start {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
 const SHARED_CSS: &str = r#"
 :root{color-scheme:dark light;--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#238636;--danger:#da3633;--warn:#d29922}
 @media(prefers-color-scheme:light){:root{--bg:#f6f8fa;--card:#ffffff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76;--accent:#0969da;--ok:#1f883d;--danger:#cf222e;--warn:#9a6700}}
@@ -67,7 +217,15 @@ h2{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute
 table.kv{width:100%;border-collapse:collapse}
 table.kv td{padding:7px 8px;border-top:1px solid var(--border);vertical-align:top}
 table.kv td.k{width:32%;font-weight:600;color:var(--muted)}
-pre.md{white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(127,127,127,.08);padding:12px;border-radius:8px}
+pre.md{white-space:pre-wrap;word-break:break-word;margin:8px 0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(127,127,127,.08);padding:12px;border-radius:8px}
+.md-body p{margin:0 0 8px}.md-body p:last-child{margin-bottom:0}
+.md-body h3,.md-body h4{margin:10px 0 6px;font-size:15px}
+.md-body ul{margin:6px 0 8px;padding-left:20px}.md-body li{margin:2px 0}
+.md-body code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(127,127,127,.14);padding:1px 5px;border-radius:4px}
+.md-body pre.md code{background:transparent;padding:0}
+.md-body blockquote{margin:6px 0;padding:4px 10px;border-left:3px solid var(--border);color:var(--muted)}
+.pill.exp{border-color:var(--warn);color:var(--warn)}
+.warn-box{padding:10px 12px;border:1px solid var(--warn);border-radius:8px;color:var(--warn);font-size:14px;margin-bottom:12px}
 iframe.sandboxed{width:100%;min-height:280px;border:1px solid var(--border);border-radius:8px;background:#fff}
 img.media{max-width:100%;border-radius:8px;border:1px solid var(--border);display:block}
 .field{margin-bottom:14px}
@@ -101,6 +259,17 @@ pub fn render_gate_html(
     decide_endpoint: &str,
     already_decided: Option<&GateResponse>,
 ) -> String {
+    render_gate_html_with_nonce(gate, decide_endpoint, already_decided, None)
+}
+
+/// Renders a standalone HTML review page with an optional per-response CSP `script_nonce` so
+/// servers can enforce `script-src 'nonce-...'` without `'unsafe-inline'`.
+pub fn render_gate_html_with_nonce(
+    gate: &ReviewGate,
+    decide_endpoint: &str,
+    already_decided: Option<&GateResponse>,
+    script_nonce: Option<&str>,
+) -> String {
     let digest = canonical_digest(gate);
     let mut html = String::with_capacity(4096);
     pushf!(
@@ -114,10 +283,22 @@ pub fn render_gate_html(
     pushf!(
         &mut html,
         "<div class=\"card\">\
-         <div><span class=\"pill\">{scope}</span><span class=\"pill\">{id}</span></div>\
-         <h1>{title}</h1>",
+         <div><span class=\"pill\">{scope}</span><span class=\"pill\">{id}</span>",
         scope = escape_html(&gate.scope),
         id = escape_html(&gate.id),
+    );
+    if let Some(exp) = gate.expires_at {
+        pushf!(
+            &mut html,
+            "<span class=\"pill exp\" id=\"exp-pill\" data-expires-at=\"{exp}\">Expires at epoch {exp}</span>"
+        );
+    }
+    if gate.hands_on_only {
+        html.push_str("<span class=\"pill exp\">Hands-On Required</span>");
+    }
+    pushf!(
+        &mut html,
+        "</div><h1>{title}</h1>",
         title = escape_html(&gate.title),
     );
     if !gate.summary.trim().is_empty() {
@@ -150,9 +331,9 @@ pub fn render_gate_html(
             ReviewArtifact::Markdown { title, body } => {
                 pushf!(
                     &mut html,
-                    "<div class=\"card\"><h2>{}</h2><pre class=\"md\">{}</pre></div>",
+                    "<div class=\"card\"><h2>{}</h2><div class=\"md-body\">{}</div></div>",
                     escape_html(title),
-                    escape_html(body)
+                    render_safe_markdown(body)
                 );
             }
             ReviewArtifact::Media {
@@ -195,13 +376,14 @@ pub fn render_gate_html(
                 html.push_str("</div>");
             }
             ReviewArtifact::SandboxedHtml { title, html: raw } => {
+                let caged = format!("{SANDBOX_SRCDOC_CSP}{raw}");
                 pushf!(
                     &mut html,
                     "<div class=\"card\"><h2>{} (Sandboxed Preview)</h2>\
                      <iframe class=\"sandboxed\" sandbox=\"\" referrerpolicy=\"no-referrer\" srcdoc=\"{}\"></iframe>\
                      </div>",
                     escape_html(title),
-                    escape_html(raw)
+                    escape_html(&caged)
                 );
             }
         }
@@ -230,7 +412,28 @@ pub fn render_gate_html(
         }
         html.push_str("</div>");
     } else {
-        html.push_str("<div class=\"card\" id=\"decision-card\"><h2>Your Decision</h2>");
+        let fields_attr = serde_json::to_string(&gate.inputs).unwrap_or_else(|_| "[]".into());
+        let exp_attr = gate
+            .expires_at
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        pushf!(
+            &mut html,
+            "<div class=\"card\" id=\"decision-card\" data-gate-id=\"{gid}\" data-digest=\"{dig}\" \
+             data-endpoint=\"{ep}\" data-fields=\"{flds}\" data-expires-at=\"{exp}\" \
+             data-hands-on=\"{ho}\"><h2>Your Decision</h2>",
+            gid = escape_html(&gate.id),
+            dig = escape_html(&digest),
+            ep = escape_html(decide_endpoint),
+            flds = escape_html(&fields_attr),
+            exp = escape_html(&exp_attr),
+            ho = if gate.hands_on_only { "1" } else { "0" },
+        );
+        if gate.hands_on_only {
+            html.push_str(
+                "<div class=\"warn-box\">This gate requires direct hands-on completion on the live surface. Remote approval is disabled.</div>",
+            );
+        }
         for field in &gate.inputs {
             render_input_field(&mut html, field);
         }
@@ -242,6 +445,14 @@ pub fn render_gate_html(
                  </div>",
             );
         }
+        let approve_btn = if gate.hands_on_only {
+            String::new()
+        } else {
+            format!(
+                "<button type=\"button\" class=\"approve\" id=\"btn-approve\">{}</button>",
+                escape_html(&gate.approve_label)
+            )
+        };
         let revise_btn = if gate.allow_revise {
             "<button type=\"button\" style=\"background:var(--warn);color:#fff\" id=\"btn-revise\">Request Changes</button>"
         } else {
@@ -250,11 +461,10 @@ pub fn render_gate_html(
         pushf!(
             &mut html,
             "<div class=\"actions\">\
-             <button type=\"button\" class=\"approve\" id=\"btn-approve\">{}</button>\
+             {approve_btn}\
              {revise_btn}\
              <button type=\"button\" class=\"cancel\" id=\"btn-cancel\">{}</button>\
              </div><div class=\"status\" id=\"status\"></div></div>",
-            escape_html(&gate.approve_label),
             escape_html(&gate.cancel_label),
         );
 
@@ -263,10 +473,18 @@ pub fn render_gate_html(
         let endpoint_js =
             serde_json::to_string(decide_endpoint).unwrap_or_else(|_| "\"\"".into());
         let inputs_meta_js = serde_json::to_string(&gate.inputs).unwrap_or_else(|_| "[]".into());
+        let expires_js = gate
+            .expires_at
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "null".into());
+        let script_open = match script_nonce {
+            Some(n) if !n.is_empty() => format!("<script nonce=\"{}\">", escape_html(n)),
+            _ => "<script>".into(),
+        };
         pushf!(
             &mut html,
-            "<script>(function(){{\
-             const GATE_ID={gate_id_js},DIGEST={digest_js},ENDPOINT={endpoint_js},FIELDS={inputs_meta_js};\
+            "{script_open}(function(){{\
+             const GATE_ID={gate_id_js},DIGEST={digest_js},ENDPOINT={endpoint_js},FIELDS={inputs_meta_js},EXPIRES_AT={expires_js};\
              let token='';\
              if(location.hash&&location.hash.includes('token=')){{\
                const p=new URLSearchParams(location.hash.slice(1));\
@@ -275,6 +493,14 @@ pub fn render_gate_html(
              }}\
              if(!token){{try{{token=sessionStorage.getItem('ptz_gate_token')||'';}}catch(_){{}}}}\
              if(token&&!token.startsWith('ptz_gate_')){{try{{sessionStorage.setItem('ptz_gate_token',token);}}catch(_){{}}}}\
+             function updateExp(){{\
+               const ep=document.getElementById('exp-pill');\
+               if(!ep||!EXPIRES_AT)return;\
+               const rem=EXPIRES_AT-Math.floor(Date.now()/1000);\
+               if(rem<=0){{ep.textContent='Expired';setBtns(true);return;}}\
+               const m=Math.floor(rem/60),s=rem%60;\
+               ep.textContent=m>=60?('Expires in '+Math.floor(m/60)+'h '+(m%60)+'m'):('Expires in '+m+'m '+s+'s');\
+             }}\
              function collectValues(){{\
                const out={{}};\
                for(const f of FIELDS){{\
@@ -319,10 +545,13 @@ pub fn render_gate_html(
                  setBtns(false);\
                }}\
              }}\
-             document.getElementById('btn-approve').addEventListener('click',()=>submitDecision(true,null));\
-             document.getElementById('btn-cancel').addEventListener('click',()=>submitDecision(false,null));\
+             const ab=document.getElementById('btn-approve');\
+             if(ab)ab.addEventListener('click',()=>submitDecision(true,null));\
+             const cb=document.getElementById('btn-cancel');\
+             if(cb)cb.addEventListener('click',()=>submitDecision(false,null));\
              const rb=document.getElementById('btn-revise');\
              if(rb)rb.addEventListener('click',()=>{{const el=document.getElementById('revise_note');submitDecision(false,el?el.value:'');}});\
+             if(EXPIRES_AT){{updateExp();setInterval(updateExp,1000);}}\
              }})();</script>"
         );
     }
@@ -508,12 +737,34 @@ mod tests {
             approve_label: "Approve".into(),
             cancel_label: "Cancel".into(),
             allow_revise: false,
-            expires_at: None,
+            hands_on_only: false,
+            expires_at: Some(1_700_000_000),
         };
-        let rendered = render_gate_html(&gate, "/api/gates/g-xss/decide", None);
+        let rendered = render_gate_html_with_nonce(
+            &gate,
+            "/api/gates/g-xss/decide",
+            None,
+            Some("abc123nonce"),
+        );
         assert!(!rendered.contains("<script>alert(1)</script>"));
         assert!(rendered.contains("Blocked unsafe media URI scheme."));
         assert!(rendered.contains("sandbox=\"\" referrerpolicy=\"no-referrer\" srcdoc=\""));
+        assert!(rendered.contains("Content-Security-Policy"));
+        assert!(rendered.contains("<script nonce=\"abc123nonce\">"));
+        assert!(rendered.contains("data-expires-at=\"1700000000\""));
         assert!(!rendered.contains("javascript:alert(1)"));
+
+        let mut ho = gate;
+        ho.hands_on_only = true;
+        let ho_html = render_gate_html(&ho, "/api/gates/g-xss/decide", None);
+        assert!(!ho_html.contains("id=\"btn-approve\""));
+        assert!(ho_html.contains("Hands-On Required"));
+
+        let md = render_safe_markdown("# Title\n- **Bold** `code` <img src=x onerror=alert(1)>\n```\n<div>x</div>\n```");
+        assert!(md.contains("<h3>Title</h3>"));
+        assert!(md.contains("<strong>Bold</strong>"));
+        assert!(md.contains("<code>code</code>"));
+        assert!(!md.contains("<img"));
+        assert!(md.contains("&lt;img"));
     }
 }
