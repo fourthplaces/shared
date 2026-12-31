@@ -329,16 +329,52 @@ pub fn read_secret_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>
         }
     }
 
-    let cap = usize::try_from(max_bytes.min(64 * 1024)).unwrap_or(4096);
-    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
-    let limit = max_bytes.saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| io_err(path, e))?;
-    if (buf.len() as u64) > max_bytes {
+    let file_len = fmeta.len();
+    if file_len > max_bytes {
         return Err(SecretFileError::TooLarge {
             path: path.to_path_buf(),
             max_bytes,
+        });
+    }
+    let exact_len = usize::try_from(file_len).map_err(|_overflow| SecretFileError::TooLarge {
+        path: path.to_path_buf(),
+        max_bytes,
+    })?;
+    // Pre-allocate the exact buffer once inside `Zeroizing<Vec<u8>>` so secret bytes are NEVER
+    // copied across heap reallocations (leaving unzeroed heap remnants).
+    let mut buf = Zeroizing::new(vec![0_u8; exact_len]);
+    let mut file = file;
+    let mut pos = 0_usize;
+    while let Some(dst) = buf.get_mut(pos..) {
+        if dst.is_empty() {
+            break;
+        }
+        let n = match file.read(dst) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_err(path, e)),
+        };
+        if n == 0 {
+            break;
+        }
+        pos = pos.saturating_add(n);
+    }
+    if pos < exact_len {
+        return Err(SecretFileError::IdentityChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut extra = [0_u8; 1];
+    let extra_read = loop {
+        match file.read(&mut extra) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_err(path, e)),
+        }
+    };
+    if extra_read > 0 {
+        return Err(SecretFileError::IdentityChanged {
+            path: path.to_path_buf(),
         });
     }
     Ok(buf)

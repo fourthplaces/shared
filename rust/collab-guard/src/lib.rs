@@ -34,7 +34,10 @@ pub use http_fence::{
     fenced_stream, FirstPollDeny,
 };
 #[cfg(feature = "revocation")]
-pub use identity::{Principal, PrincipalBadge, RevocationSignal, RevocationSwitch, VerifiedGrant};
+pub use identity::{
+    Principal, PrincipalBadge, RevocationSignal, RevocationSwitch, RoleAttenuation,
+    RoleEscalationError, VerifiedGrant,
+};
 pub use lease::{FieldLease, FieldPath, LeaseConflict, LeaseError, LeaseTable};
 pub use presence::{
     palette_color_for_slot, PresenceConfig, PresenceEntry, PresenceError, PresenceStatus,

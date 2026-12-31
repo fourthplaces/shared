@@ -61,9 +61,19 @@ pub enum DisclosureDenied {
 }
 
 /// Explicit anchor defining what "local" means (e.g. `hub:abc`, `device:mac1`, `tenant:t1`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct BoundaryId(String);
+
+impl<'de> Deserialize<'de> for BoundaryId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl BoundaryId {
     pub fn new(raw: impl Into<String>) -> Result<Self, DisclosureError> {
@@ -86,13 +96,38 @@ impl fmt::Display for BoundaryId {
 }
 
 /// Typed egress destination checked against an explicit allowlist.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Destination {
     Peer { id: String },
     Room { id: String },
     Bridge { protocol: String, target: String },
     External { id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DestinationRaw {
+    Peer { id: String },
+    Room { id: String },
+    Bridge { protocol: String, target: String },
+    External { id: String },
+}
+
+impl<'de> Deserialize<'de> for Destination {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match DestinationRaw::deserialize(deserializer)? {
+            DestinationRaw::Peer { id } => Self::peer(id).map_err(serde::de::Error::custom),
+            DestinationRaw::Room { id } => Self::room(id).map_err(serde::de::Error::custom),
+            DestinationRaw::Bridge { protocol, target } => {
+                Self::bridge(protocol, target).map_err(serde::de::Error::custom)
+            }
+            DestinationRaw::External { id } => Self::external(id).map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl Destination {
@@ -148,17 +183,48 @@ impl fmt::Display for Destination {
 ///
 /// Encryption is a channel property and NEVER implies export permission: even an E2EE peer
 /// destination must be explicitly present in `AllowDestinations` before [`Exportable::authorize`]
-/// will succeed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// will succeed. Deserialization normalizes empty `AllowDestinations` into `LocalOnly` so
+/// `intersect` is strictly idempotent (`p.intersect(&p) == p`) over every representable policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum DisclosurePolicy {
     /// Data must never leave `boundary` (blocks pipes, bridges, cloud teleports, external models).
     LocalOnly { boundary: BoundaryId },
-    /// Data may leave `origin` strictly to destinations present in `allowed` (empty = deny all).
+    /// Data may leave `origin` strictly to destinations present in `allowed` (non-empty when constructed or deserialized).
     AllowDestinations {
         origin: BoundaryId,
         allowed: BTreeSet<Destination>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum DisclosurePolicyRaw {
+    LocalOnly {
+        boundary: BoundaryId,
+    },
+    AllowDestinations {
+        origin: BoundaryId,
+        allowed: BTreeSet<Destination>,
+    },
+}
+
+impl<'de> Deserialize<'de> for DisclosurePolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match DisclosurePolicyRaw::deserialize(deserializer)? {
+            DisclosurePolicyRaw::LocalOnly { boundary } => Ok(Self::LocalOnly { boundary }),
+            DisclosurePolicyRaw::AllowDestinations { origin, allowed } => {
+                if allowed.is_empty() {
+                    Ok(Self::LocalOnly { boundary: origin })
+                } else {
+                    Ok(Self::AllowDestinations { origin, allowed })
+                }
+            }
+        }
+    }
 }
 
 impl DisclosurePolicy {
@@ -202,20 +268,24 @@ impl DisclosurePolicy {
         }
     }
 
-    /// Strict transitive intersection for derived content (summaries, joins, pipes).
-    /// Any `LocalOnly` input forces the result to `LocalOnly`.
+    /// Strict, **commutative, associative, and idempotent** transitive intersection for derived
+    /// content (summaries, joins, pipes).
+    ///
+    /// - Any `LocalOnly` input forces the result to `LocalOnly`.
+    /// - When two policies of the same variant carry distinct boundaries, the lexicographically
+    ///   smallest `BoundaryId` is selected as the canonical origin label so
+    ///   `a.intersect(&b) == b.intersect(&a)` holds in every arrival order (note: the single
+    ///   origin label is a canonical tie-breaker, not a multi-boundary set; permission narrowing
+    ///   is exact set intersection).
     pub fn intersect(&self, other: &Self) -> Self {
+        let origin = self.origin().min(other.origin()).clone();
         match (self, other) {
-            (Self::LocalOnly { boundary }, _) => Self::LocalOnly {
-                boundary: boundary.clone(),
-            },
-            (_, Self::LocalOnly { boundary }) => Self::LocalOnly {
-                boundary: boundary.clone(),
-            },
+            (Self::LocalOnly { .. }, _) | (_, Self::LocalOnly { .. }) => {
+                Self::LocalOnly { boundary: origin }
+            }
             (
                 Self::AllowDestinations {
-                    origin: origin_a,
-                    allowed: allowed_a,
+                    allowed: allowed_a, ..
                 },
                 Self::AllowDestinations {
                     allowed: allowed_b, ..
@@ -224,12 +294,10 @@ impl DisclosurePolicy {
                 let common: BTreeSet<Destination> =
                     allowed_a.intersection(allowed_b).cloned().collect();
                 if common.is_empty() {
-                    Self::LocalOnly {
-                        boundary: origin_a.clone(),
-                    }
+                    Self::LocalOnly { boundary: origin }
                 } else {
                     Self::AllowDestinations {
-                        origin: origin_a.clone(),
+                        origin,
                         allowed: common,
                     }
                 }
@@ -437,7 +505,54 @@ mod tests {
         assert!(empty.is_local_only());
         assert!(Exportable::authorize(Labeled::new(empty, "nope"), &peer_b).is_err());
 
-        let none = DisclosurePolicy::intersect_all(hub_a, []);
+        let none = DisclosurePolicy::intersect_all(hub_a.clone(), []);
         assert!(none.is_local_only());
+
+        // Algebraic lattice laws: commutativity, associativity, idempotence across distinct boundaries.
+        let hub_b = BoundaryId::new("hub:b").unwrap();
+        let hub_c = BoundaryId::new("hub:c").unwrap();
+        let d1 = Destination::peer("hub:p1").unwrap();
+        let d2 = Destination::peer("hub:p2").unwrap();
+        let policies = [
+            DisclosurePolicy::local_only(hub_a.clone()),
+            DisclosurePolicy::local_only(hub_b.clone()),
+            DisclosurePolicy::allow_destinations(hub_c.clone(), [d1.clone(), d2.clone()]),
+            DisclosurePolicy::allow_destinations(hub_b, [d2]),
+            DisclosurePolicy::allow_destinations(hub_a, [d1]),
+        ];
+        for p in &policies {
+            assert_eq!(p.intersect(p), *p, "idempotence");
+            for q in &policies {
+                assert_eq!(p.intersect(q), q.intersect(p), "commutativity");
+                for r in &policies {
+                    assert_eq!(
+                        p.intersect(q).intersect(r),
+                        p.intersect(&q.intersect(r)),
+                        "associativity"
+                    );
+                }
+            }
+        }
+
+        // Deserialized empty AllowDestinations normalizes to LocalOnly, preserving idempotence.
+        let deserialized: DisclosurePolicy = serde_json::from_str(
+            r#"{"mode":"allow_destinations","origin":"hub:local","allowed":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            deserialized,
+            DisclosurePolicy::local_only(BoundaryId::new("hub:local").unwrap())
+        );
+        assert_eq!(deserialized.intersect(&deserialized), deserialized);
+
+        // Deserializing empty/whitespace BoundaryId or Destination fails closed.
+        assert!(serde_json::from_str::<BoundaryId>(r#""   ""#).is_err());
+        assert!(serde_json::from_str::<Destination>(r#"{"kind":"peer","id":"  "}"#).is_err());
+        assert!(
+            serde_json::from_str::<Destination>(r#"{"kind":"bridge","protocol":"slack","target":""}"#)
+                .is_err()
+        );
+        let trimmed: BoundaryId = serde_json::from_str(r#""  hub:trimmed  ""#).unwrap();
+        assert_eq!(trimmed.as_str(), "hub:trimmed");
     }
 }

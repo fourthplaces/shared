@@ -1,14 +1,16 @@
-//! Compile-time proof-token identity and cascade-revocation chain (Omono pattern):
+//! Proof-token identity and cascade-revocation chain (Omono pattern):
 //!
 //! `RevocationSwitch::mint_grant` → [`VerifiedGrant`] → [`Principal::from_grant`] → [`Principal::delegate`].
 //!
-//! - All identity fields are private: route handlers cannot spoof or hand-construct a
-//!   [`VerifiedGrant`] or [`Principal`] outside the auth boundary.
-//! - Delegating a principal (`Principal::delegate`) automatically clones the parent's
-//!   [`RevocationSignal`] and anchors `on_behalf_of` to the root `grant_id`, so revoking a human
-//!   grant fires revocation on every delegated agent / MCP session instantaneously.
+//! - **Trust boundary:** `RevocationSwitch::mint_grant`, `Principal::local_host`, and
+//!   `Principal::system` are authority-layer constructors; route/domain handlers should accept
+//!   `&VerifiedGrant` or `&Principal` rather than constructing them directly. Private fields ensure
+//!   consumers cannot mutate an existing principal's `role`, `grant_id`, or `RevocationSignal`.
+//! - Delegating a principal (`Principal::delegate`) enforces role attenuation via
+//!   [`RoleAttenuation`], clones the parent's [`RevocationSignal`], and anchors `on_behalf_of` to
+//!   the root `grant_id`, so revoking a human grant fires revocation on every descendant delegate.
 //! - [`Principal::cursor_reader`] binds `live-view` cursors strictly to the caller's exact
-//!   `grant_id`, preventing revoke-then-re-invite cursor reuse.
+//!   `grant_id` using collision-free length-prefixed encoding.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -16,7 +18,34 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::sync::watch;
+
+use crate::proxy_identity::ProxyRole;
+
+/// Role privilege ordering enforced by [`Principal::delegate`] so no principal can ever mint a
+/// delegate with higher privilege than itself (e.g. a `Viewer` delegating an `Owner`).
+pub trait RoleAttenuation: Copy {
+    fn may_delegate_to(self, child: Self) -> bool;
+}
+
+impl RoleAttenuation for ProxyRole {
+    fn may_delegate_to(self, child: Self) -> bool {
+        match self {
+            ProxyRole::Owner => true,
+            ProxyRole::Collaborator => matches!(
+                child,
+                ProxyRole::Collaborator | ProxyRole::Viewer | ProxyRole::Agent
+            ),
+            ProxyRole::Agent => matches!(child, ProxyRole::Agent | ProxyRole::Viewer),
+            ProxyRole::Viewer => matches!(child, ProxyRole::Viewer),
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[error("delegation refused: child role exceeds parent principal privilege")]
+pub struct RoleEscalationError;
 
 fn current_unix_ms() -> u64 {
     SystemTime::now()
@@ -52,8 +81,12 @@ fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+fn is_watch_revoked(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
+}
+
 async fn watch_wait_revoked(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
+    if is_watch_revoked(rx) {
         return;
     }
     loop {
@@ -87,8 +120,8 @@ impl RevocationSignal {
     }
 
     pub fn is_revoked_at(&self, now_ms: u64) -> bool {
-        *self.primary.borrow()
-            || self.aux.iter().any(|rx| *rx.borrow())
+        is_watch_revoked(&self.primary)
+            || self.aux.iter().any(is_watch_revoked)
             || self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
     }
 
@@ -370,22 +403,28 @@ impl<R: Copy> Principal<R> {
     }
 
     /// Mints a delegated principal (e.g. an agent dot or MCP session) acting on behalf of `parent`.
-    /// Inherits `parent`'s revocation signal and root `grant_id` so revoking the human cascades
-    /// instantaneously to every descendant delegate.
+    /// Enforces [`RoleAttenuation`] (a delegate can NEVER escalate privilege above `parent.role`),
+    /// inherits `parent`'s revocation signal, and anchors `on_behalf_of_grant` to the root grant.
     pub fn delegate(
         parent: &Self,
         delegate_id: impl Into<String>,
         role: R,
         label: impl Into<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RoleEscalationError>
+    where
+        R: RoleAttenuation,
+    {
+        if !parent.role.may_delegate_to(role) {
+            return Err(RoleEscalationError);
+        }
+        Ok(Self {
             id: delegate_id.into(),
             role,
             label: label.into(),
             badge: PrincipalBadge::Delegated,
             on_behalf_of_grant: parent.on_behalf_of_grant.clone(),
             revoke: parent.revoke.clone(),
-        }
+        })
     }
 
     pub fn id(&self) -> &str {
@@ -426,14 +465,14 @@ impl<R: Copy> Principal<R> {
     }
 
     /// Canonical `live-view` `Binding.reader` string bound to this principal's exact grant.
-    /// Guarantees a revoked-then-re-invited guest can never resume a pre-revocation cursor.
+    /// Length-prefixes `delegate_id` so arbitrary `@` characters in IDs can never cause collisions.
     pub fn cursor_reader(&self) -> String {
         match self.badge {
             PrincipalBadge::Local => "local".to_string(),
             PrincipalBadge::System => "system".to_string(),
             PrincipalBadge::Guest => format!("grant:{}", self.id),
             PrincipalBadge::Delegated => match &self.on_behalf_of_grant {
-                Some(gid) => format!("delegate:{}@{gid}", self.id),
+                Some(gid) => format!("delegate:{}:{}@{gid}", self.id.len(), self.id),
                 None => format!("delegate:{}", self.id),
             },
         }
@@ -451,6 +490,16 @@ mod tests {
         Agent,
     }
 
+    impl RoleAttenuation for Role {
+        fn may_delegate_to(self, child: Self) -> bool {
+            match self {
+                Role::Host => true,
+                Role::Guest => matches!(child, Role::Guest | Role::Agent),
+                Role::Agent => matches!(child, Role::Agent),
+            }
+        }
+    }
+
     #[test]
     fn revoking_human_grant_cascades_to_delegated_agents_and_binds_cursors() {
         let host = Principal::local_host(Role::Host, "Craig");
@@ -463,11 +512,46 @@ mod tests {
             panic!("mint grant");
         };
         let alex = Principal::from_grant(&grant);
-        let agent = Principal::delegate(&alex, "agent:node-7", Role::Agent, "@designer");
-        let child_agent = Principal::delegate(&agent, "agent:node-8", Role::Agent, "@helper");
+        let Ok(agent) = Principal::delegate(&alex, "agent:node-7", Role::Agent, "@designer") else {
+            panic!("delegate agent");
+        };
+        let Ok(child_agent) = Principal::delegate(&agent, "agent:node-8", Role::Agent, "@helper")
+        else {
+            panic!("delegate child agent");
+        };
+
+        // Privilege escalation must be refused!
+        assert!(matches!(
+            Principal::delegate(&alex, "escalate", Role::Host, "bad"),
+            Err(RoleEscalationError)
+        ));
+        assert!(matches!(
+            Principal::delegate(&agent, "escalate", Role::Guest, "bad"),
+            Err(RoleEscalationError)
+        ));
+
+        // Collision-free cursor_reader even with '@' in delegate_id or grant_id.
+        let sw_a = RevocationSwitch::new();
+        let Some(g_a) = sw_a.mint_grant("b@c", "A", ProxyRole::Collaborator) else {
+            panic!("mint g_a");
+        };
+        let Ok(p_a) = Principal::delegate(&Principal::from_grant(&g_a), "a", ProxyRole::Agent, "d1")
+        else {
+            panic!("delegate p_a");
+        };
+        let sw_b = RevocationSwitch::new();
+        let Some(g_b) = sw_b.mint_grant("c", "B", ProxyRole::Collaborator) else {
+            panic!("mint g_b");
+        };
+        let Ok(p_b) =
+            Principal::delegate(&Principal::from_grant(&g_b), "a@b", ProxyRole::Agent, "d2")
+        else {
+            panic!("delegate p_b");
+        };
+        assert_ne!(p_a.cursor_reader(), p_b.cursor_reader());
 
         assert_eq!(alex.cursor_reader(), "grant:grant-alex-1");
-        assert_eq!(agent.cursor_reader(), "delegate:agent:node-7@grant-alex-1");
+        assert_eq!(agent.cursor_reader(), "delegate:12:agent:node-7@grant-alex-1");
         assert_eq!(child_agent.grant_id(), Some("grant-alex-1"));
         assert!(!alex.is_revoked());
         assert!(!agent.is_revoked());
@@ -505,5 +589,21 @@ mod tests {
             panic!("3-way combined signal must wake immediately");
         };
         assert!(revoked);
+    }
+
+    #[tokio::test]
+    async fn dropped_switch_fails_closed_in_both_sync_and_async_checks() {
+        let primary_sw = RevocationSwitch::new();
+        let aux_sw = RevocationSwitch::new();
+        let mut combined = primary_sw.signal().combine(&aux_sw.signal());
+        assert!(!combined.is_revoked());
+
+        // Dropping a switch without calling `revoke()` (e.g. replacing RuntimeRevocationRegistry)
+        // MUST immediately fail closed in BOTH synchronous `is_revoked()` AND async `revoked()`!
+        drop(aux_sw);
+        assert!(combined.is_revoked());
+        assert!(tokio::time::timeout(Duration::from_millis(200), combined.revoked())
+            .await
+            .is_ok());
     }
 }

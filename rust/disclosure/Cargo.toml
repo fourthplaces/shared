@@ -11,5 +11,8 @@ description = "Pure, zero-I/O fail-closed data disclosure policy (LocalOnly defa
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true

@@ -14,9 +14,15 @@ pub enum SecretError {
 }
 
 /// A validated, non-empty secret string whose `Debug` output is always redacted and whose
-/// comparison runs in constant time.
-#[derive(Clone, PartialEq, Eq)]
+/// comparison (`==` and [`Self::matches`]) runs in constant time.
+#[derive(Clone, Eq)]
 pub struct NonEmptySecret(String);
+
+impl PartialEq for NonEmptySecret {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
+    }
+}
 
 impl NonEmptySecret {
     pub fn new(raw: impl Into<String>) -> Result<Self, SecretError> {

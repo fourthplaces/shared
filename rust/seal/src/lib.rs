@@ -106,8 +106,9 @@ pub fn generate_key() -> Result<Key> {
     Ok(key)
 }
 
-/// Seal `plaintext` with an explicit 24-byte `nonce` (deterministic for known-answer vectors).
-pub fn seal_with_nonce(
+/// Internal deterministic helper for known-answer vectors; production callers always use
+/// [`seal_with`] which draws a fresh OS-CSPRNG 24-byte nonce.
+fn seal_with_nonce(
     key: &[u8; KEY_LEN],
     aad: &[u8],
     nonce: [u8; NONCE_LEN],
@@ -640,7 +641,7 @@ impl DataKey {
     }
 }
 
-/// Deterministic domain-separated scope-bound SHA-256 idempotency digest.
+/// Deterministic length-prefixed, domain-separated, scope-bound SHA-256 idempotency digest.
 pub fn scoped_idempotency_digest(
     profile: &SealProfile,
     domain_tag: &str,
@@ -649,13 +650,17 @@ pub fn scoped_idempotency_digest(
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(profile.scoped_digest_domain);
-    h.update(domain_tag.as_bytes());
-    h.update(b"\0");
+    let dom = profile.scoped_digest_domain;
+    h.update((dom.len() as u64).to_be_bytes());
+    h.update(dom);
+    let tag = domain_tag.as_bytes();
+    h.update((tag.len() as u64).to_be_bytes());
+    h.update(tag);
+    h.update((scope_ids.len() as u64).to_be_bytes());
     for id in scope_ids {
         h.update(id.as_bytes());
-        h.update(b"\0");
     }
+    h.update((raw_bytes.len() as u64).to_be_bytes());
     h.update(raw_bytes);
     h.finalize().into()
 }
@@ -779,6 +784,19 @@ mod tests {
         assert_eq!(
             mac_hex,
             "ebc0b51573b32de3b24167de76814a1e7663a30c10e83717cec73df7cd317017"
+        );
+
+        let scoped_mac = scoped_idempotency_digest(
+            &OMONO_COMPAT,
+            "tether.idempotency.v1",
+            &[scope, record],
+            b"canonical-payload",
+        );
+        let scoped_hex: String = scoped_mac.iter().map(|b| format!("{b:02x}")).collect();
+        // Known-Answer Test pinning length-prefixed `scoped_idempotency_digest` encoding.
+        assert_eq!(
+            scoped_hex,
+            "34b787553853ab0784b7b297c76e38f1c219aa9cb6d01ada195a1d1e456a1a04"
         );
     }
 

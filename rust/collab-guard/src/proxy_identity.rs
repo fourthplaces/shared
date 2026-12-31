@@ -227,6 +227,12 @@ impl ProxyPrincipal {
                         reason: "human principal cannot carry agent role",
                     });
                 }
+                if has_obo {
+                    return Err(ProxyIdentityError::InvalidPrincipalKind {
+                        kind: self.kind,
+                        reason: "human principal must not specify on_behalf_of",
+                    });
+                }
             }
             PrincipalKind::PersonalAgent => {
                 if !has_obo {
@@ -537,8 +543,16 @@ mod tests {
             "surf_dotwork_1",
             1_700_000_000_000,
         )
-        .with_palette_slot(2)
-        .with_on_behalf_of("g_alex");
+        .with_palette_slot(2);
+
+        let invalid_human = principal.clone().with_on_behalf_of("g_alex");
+        assert!(matches!(
+            invalid_human.validate_invariants(),
+            Err(ProxyIdentityError::InvalidPrincipalKind {
+                kind: PrincipalKind::Human,
+                ..
+            })
+        ));
 
         let Ok(header) = sign_proxy_identity(&secret, &principal) else {
             panic!("expected sign to succeed");
