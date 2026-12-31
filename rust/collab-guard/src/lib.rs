@@ -13,6 +13,8 @@
 
 mod control_baton;
 mod guard;
+#[cfg(feature = "http")]
+mod http_fence;
 #[cfg(feature = "revocation")]
 mod identity;
 mod lease;
@@ -26,6 +28,11 @@ pub use control_baton::{
     DEFAULT_BATON_IDLE_RELEASE_MS,
 };
 pub use guard::{GuardError, GuardMode, LocalhostGuard};
+#[cfg(feature = "http")]
+pub use http_fence::{
+    fenced_body_stream, fenced_bytes_with_status, fenced_json, fenced_json_with_status,
+    fenced_stream, FirstPollDeny,
+};
 #[cfg(feature = "revocation")]
 pub use identity::{Principal, PrincipalBadge, RevocationSignal, RevocationSwitch, VerifiedGrant};
 pub use lease::{FieldLease, FieldPath, LeaseConflict, LeaseError, LeaseTable};

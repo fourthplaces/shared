@@ -1,0 +1,22 @@
+[package]
+name = "secret-file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.89"
+description = "Crash-safe, TOCTOU-free persistence of small secret files on disk (O_CREAT|O_EXCL 0600, advisory init lock, symlink/hardlink refusal, Zeroizing buffers, fsync, atomic rename)."
+
+[dependencies]
+getrandom = "0.2"
+thiserror.workspace = true
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
