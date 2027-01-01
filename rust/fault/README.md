@@ -24,8 +24,9 @@ bounded stream capture, audience-fenced outbound views, and replay-safe recovery
      not compile).
    - `CapturedStream`, `EvidencePayload`, and `Evidence` intentionally implement **neither
      `Serialize`, `Debug`, `Display`, nor `disclosure::Disclosed`**.
-   - `MemberView` has zero fields capable of holding runtime strings, paths, codes, or operator
-     actions, and `project_member` does not accept a `RunFailure`.
+   - `MemberView` cannot carry error codes, component labels, paths, raw stderr, or operator
+     actions, and `project_member` does not accept a `RunFailure` (`PublicReference` and
+     `ActionRef` carry validated opaque IDs supplied by the host).
 5. **Optional `disclosure` integration:** Enable the opt-in `disclosure` feature for
    `ScopedReport<V: OutboundView>` implementing `disclosure::Disclosed` (with redacted `Debug`,
    no `Serialize`, and view extraction strictly via `ScopedReport::into_authorized`); default

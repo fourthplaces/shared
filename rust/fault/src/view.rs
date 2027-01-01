@@ -111,19 +111,15 @@ impl MemberState {
             Self::WaitingForOperator => {
                 "This operation cannot continue until an operator restores service."
             }
-            Self::RetryScheduled => {
-                "The service is temporarily busy. This operation is queued to retry automatically."
-            }
+            Self::RetryScheduled => "This operation is queued to retry automatically.",
             Self::NeedsConfirmation => {
                 "This operation requires explicit confirmation before proceeding."
             }
             Self::InputRejected => {
                 "The submitted input was rejected and could not be processed."
             }
-            Self::Failed => "This operation could not be completed. Please try again later.",
-            Self::NotSaved => {
-                "This operation could not be completed or saved. Please try again later."
-            }
+            Self::Failed => "This operation could not be completed.",
+            Self::NotSaved => "This operation could not be completed or saved.",
             Self::Cancelled => "This operation was cancelled.",
         }
     }
