@@ -1,0 +1,13 @@
+[package]
+name = "outbound-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure zero-I/O outbound action classification, fail-closed commit gates, timezone-aware quiet-hours/rate policy, and canonical crossing state machine"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

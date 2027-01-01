@@ -1,0 +1,12 @@
+[package]
+name = "egress-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-dependency SSRF host/IP validation, DNS-pinned HTTPS URL checks, wildcard domain allowlists, and multi-encoding secret exfiltration detection"
+
+[dependencies]
+
+[lints]
+workspace = true

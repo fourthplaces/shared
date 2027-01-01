@@ -1,9 +1,11 @@
 //! `os-cage`: zero-dependency, zero-`unsafe`, zero-`tokio` OS-kernel subprocess caging primitives
-//! shared across Fourth Places agent hosts (Mothership, Protozoa).
+//! shared across agent host runtimes.
 
 pub mod bwrap;
 pub mod env;
+pub mod policy;
 pub mod process;
+pub mod scrub;
 pub mod seatbelt;
 pub mod tmpdir;
 

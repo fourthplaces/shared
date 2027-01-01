@@ -724,6 +724,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "egress-policy"
+version = "0.1.0"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1868,6 +1872,13 @@ dependencies = [
 [[package]]
 name = "os-cage"
 version = "0.1.0"
+
+[[package]]
+name = "outbound-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "outref"

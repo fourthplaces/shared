@@ -97,7 +97,7 @@ pub struct EnvAllowlistPolicy<'a> {
     pub safe_prefixes: &'a [&'a str],
     /// Provider-specific prefixes permitted ONLY when `tainted == false`.
     pub provider_prefixes: &'a [&'a str],
-    /// Additional caller-supplied exact secret variable names to always strip (e.g. from Airlock).
+    /// Additional caller-supplied exact secret variable names to always strip.
     pub extra_secret_keys: &'a [&'a str],
     /// When `true`, even `provider_prefixes` are denied so prompt-injected code cannot read keys.
     pub tainted: bool,
@@ -117,16 +117,19 @@ where
         let Some(ks) = k.to_str() else {
             continue;
         };
+        let is_explicit_extra = policy
+            .extra_secret_keys
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(ks));
+        if is_explicit_extra {
+            continue;
+        }
         let provider_allowed = !policy.tainted
             && policy
                 .provider_prefixes
                 .iter()
                 .any(|p| ks.starts_with(p));
-        let is_secret = is_ambient_secret_env_key(ks)
-            || policy
-                .extra_secret_keys
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(ks));
+        let is_secret = is_ambient_secret_env_key(ks);
         let general_allowed = (policy.safe_exact.contains(&ks)
             || policy.safe_prefixes.iter().any(|p| ks.starts_with(p)))
             && !is_secret;
@@ -135,6 +138,61 @@ where
         }
     }
     kept
+}
+
+/// Environment variable set to `"1"` inside every spawned OS cage so nested allocators
+/// know they are already executing under kernel confinement.
+pub const OS_CAGE_ACTIVE_ENV: &str = "OS_CAGE_ACTIVE";
+
+/// Returns `true` for invalid environment variable names (anything outside
+/// `^[A-Za-z_][A-Za-z0-9_]*$`), dynamic-loader, interpreter-hijack, proxy/TLS-override, VCS,
+/// toolchain-wrapper, or cage-control environment variable keys that MUST NEVER be accepted via
+/// untrusted or vault-sourced `injected_env`.
+pub fn is_forbidden_injected_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return true;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return true;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return true;
+    }
+    let up = key.to_ascii_uppercase();
+    up.starts_with("LD_")
+        || up.starts_with("DYLD_")
+        || up.starts_with("PYTHON")
+        || up.starts_with("GIT_")
+        || up.starts_with("BASH_FUNC_")
+        || up.starts_with("CARGO_")
+        || up.ends_with("_PROXY")
+        || up == OS_CAGE_ACTIVE_ENV
+        || up.ends_with("_OS_CAGE_ACTIVE")
+        || matches!(
+            up.as_str(),
+            "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "NODE_OPTIONS"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "RUSTC_WRAPPER"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+        )
 }
 
 /// Clears `cmd`'s inherited environment and re-applies only variables permitted by `policy` from
@@ -200,12 +258,40 @@ mod tests {
             (OsString::from("CARGO_TARGET_DIR"), OsString::from("/tmp/t")),
             (OsString::from("CARGO_REGISTRY_TOKEN"), OsString::from("tok")),
             (OsString::from("CLAUDE_CODE_OAUTH_TOKEN"), OsString::from("ok")),
+            (OsString::from("CLAUDE_DENIED_EXTRA"), OsString::from("strip_me")),
             (OsString::from("OPENAI_API_KEY"), OsString::from("nope")),
         ];
-        let kept: Vec<String> = filter_allowlist_env(pairs, &policy)
+        let policy_with_extra = EnvAllowlistPolicy {
+            extra_secret_keys: &["CARGO_NET_OFFLINE_SECRET", "CLAUDE_DENIED_EXTRA"],
+            ..policy
+        };
+        let kept: Vec<String> = filter_allowlist_env(pairs, &policy_with_extra)
             .into_iter()
             .filter_map(|(k, _)| k.into_string().ok())
             .collect();
         assert_eq!(kept, vec!["PATH", "CARGO_TARGET_DIR", "CLAUDE_CODE_OAUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn forbidden_injected_env_key_blocks_equals_and_hijack_keys() {
+        for bad in [
+            "",
+            "BASH_ENV=/tmp/evil",
+            "FOO=BAR",
+            "1BAD",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONSTARTUP",
+            "GIT_SSH_COMMAND",
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+            "RUSTC_WRAPPER",
+            "OS_CAGE_ACTIVE",
+            "APP_OS_CAGE_ACTIVE",
+        ] {
+            assert!(is_forbidden_injected_env_key(bad), "must reject `{bad}`");
+        }
+        assert!(!is_forbidden_injected_env_key("SLACK_BOT_TOKEN"));
+        assert!(!is_forbidden_injected_env_key("APP_CUSTOM_VAR_1"));
     }
 }
