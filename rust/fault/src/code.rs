@@ -41,7 +41,7 @@ pub enum RetryHint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lasts {
-    /// Scoped to this attempt only; does not open a dependency circuit breaker.
+    /// Scoped to this attempt or resource only; does not open a dependency-wide circuit breaker.
     Attempt,
     /// Dependency should cool down until `retry_after_ms` (or host default backoff) elapses.
     ForRetryAfter,
@@ -57,11 +57,11 @@ pub enum Lasts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Basis {
-    /// Established directly by OS, supervisor, sandbox, or timer facts (e.g. `ENOENT`, `E2BIG`, timeout).
+    /// Established directly by OS, supervisor, isolation, or timer facts (e.g. `ENOENT`, `E2BIG`, timeout).
     Runtime,
     /// Established by a documented structured protocol (e.g. HTTP status, structured error frame, status probe).
     StructuredProtocol,
-    /// Advisory match from unstructured child text; never authoritative for automatic recovery.
+    /// Advisory match from unstructured output text; never authoritative for automatic recovery.
     TextHint,
     /// No structured signal established a specific cause.
     Unclassified,
@@ -122,16 +122,18 @@ pub enum Code {
     Unknown,
 }
 
-/// Fixed metadata and policy tuple owned by a [`Code`].
+/// Fixed intrinsic metadata tuple owned by a [`Code`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Descriptor {
     pub wire: &'static str,
     pub blame: Blame,
     pub retry_hint: RetryHint,
     pub lasts: Lasts,
-    /// Higher values indicate more specific, actionable operator diagnoses when ranking attempts.
-    pub actionability: u8,
-    /// Fixed plain-English operator sentence (never runtime text, paths, or vendor prose).
+    /// Intrinsic diagnostic specificity used as a default tie-breaker when selecting a primary
+    /// fault across attempts (specific causes outrank generic `ProcessFailed` / `Unknown`).
+    /// Hosts with custom prioritization can override ranking via [`crate::RunFailure::primary_fault_by`].
+    pub specificity: u8,
+    /// Fixed neutral operator description (never runtime text, paths, vendor names, or persona copy).
     pub operator_message: &'static str,
 }
 
@@ -168,7 +170,7 @@ impl Code {
                 blame: Blame::Setup,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::UntilFixed,
-                actionability: 95,
+                specificity: 95,
                 operator_message: "No credentials are configured for this dependency.",
             },
             Self::AuthRejected => Descriptor {
@@ -176,15 +178,16 @@ impl Code {
                 blame: Blame::Setup,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::UntilFixed,
-                actionability: 95,
+                specificity: 95,
                 operator_message: "Authentication was rejected by the dependency.",
             },
             Self::AccessDenied => Descriptor {
                 wire: "access.denied",
-                blame: Blame::Setup,
+                blame: Blame::Policy,
                 retry_hint: RetryHint::NotUnchanged,
-                lasts: Lasts::UntilFixed,
-                actionability: 90,
+                // Per-resource authorization denials must not trip a dependency-wide breaker.
+                lasts: Lasts::Attempt,
+                specificity: 90,
                 operator_message: "The configured credentials do not have permission for this operation.",
             },
             Self::PaymentRequired => Descriptor {
@@ -192,39 +195,39 @@ impl Code {
                 blame: Blame::Budget,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::UntilFixed,
-                actionability: 90,
-                operator_message: "The dependency account or budget cap prevented execution.",
+                specificity: 90,
+                operator_message: "The account balance or spending limit prevented execution.",
             },
             Self::InputTooLarge => Descriptor {
                 wire: "input.too_large",
                 blame: Blame::Limit,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 75,
-                operator_message: "The request exceeded the dependency's input size limit.",
+                specificity: 75,
+                operator_message: "The input exceeded the maximum supported size.",
             },
             Self::InputRejected => Descriptor {
                 wire: "input.rejected",
                 blame: Blame::Input,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 70,
-                operator_message: "The dependency rejected the request payload.",
+                specificity: 70,
+                operator_message: "The input was rejected as invalid.",
             },
             Self::LaunchMissing => Descriptor {
                 wire: "launch.missing",
                 blame: Blame::Setup,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::UntilFixed,
-                actionability: 85,
-                operator_message: "The required executable was not found on the host.",
+                specificity: 85,
+                operator_message: "The required executable was not found.",
             },
             Self::LaunchTooLarge => Descriptor {
                 wire: "launch.too_large",
                 blame: Blame::Limit,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 85,
+                specificity: 85,
                 operator_message: "The operating system rejected launch because arguments or environment exceeded platform limits.",
             },
             Self::LaunchFailed => Descriptor {
@@ -232,39 +235,39 @@ impl Code {
                 blame: Blame::Setup,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 70,
-                operator_message: "The operating system failed to start the child process.",
+                specificity: 70,
+                operator_message: "The operating system failed to start the process.",
             },
             Self::IsolationFailed => Descriptor {
                 wire: "isolation.failed",
                 blame: Blame::Setup,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::UntilFixed,
-                actionability: 92,
-                operator_message: "Required sandbox isolation could not be established; execution was refused.",
+                specificity: 92,
+                operator_message: "Required isolation could not be established; execution was refused.",
             },
             Self::RateLimited => Descriptor {
                 wire: "rate.limited",
                 blame: Blame::Limit,
                 retry_hint: RetryHint::Backoff,
                 lasts: Lasts::ForRetryAfter,
-                actionability: 80,
-                operator_message: "The dependency throttled requests.",
+                specificity: 80,
+                operator_message: "Requests are currently being rate-limited.",
             },
             Self::Unavailable => Descriptor {
                 wire: "dependency.unavailable",
                 blame: Blame::Dependency,
                 retry_hint: RetryHint::Backoff,
                 lasts: Lasts::ForRetryAfter,
-                actionability: 65,
-                operator_message: "The dependency could not be reached or returned a transient server error.",
+                specificity: 65,
+                operator_message: "The dependency could not be reached or returned a transient error.",
             },
             Self::DeadlineExceeded => Descriptor {
                 wire: "deadline.exceeded",
                 blame: Blame::Limit,
                 retry_hint: RetryHint::Backoff,
                 lasts: Lasts::Attempt,
-                actionability: 60,
+                specificity: 60,
                 operator_message: "The operation exceeded its deadline.",
             },
             Self::ProtocolInvalid => Descriptor {
@@ -272,7 +275,7 @@ impl Code {
                 blame: Blame::Dependency,
                 retry_hint: RetryHint::Unknown,
                 lasts: Lasts::Attempt,
-                actionability: 55,
+                specificity: 55,
                 operator_message: "The dependency ended without a valid structured response.",
             },
             Self::PolicyDisclosure => Descriptor {
@@ -280,23 +283,23 @@ impl Code {
                 blame: Blame::Policy,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 88,
-                operator_message: "Disclosure policy forbids sending this scope to the selected target.",
+                specificity: 88,
+                operator_message: "Disclosure policy forbids routing this operation to the selected target.",
             },
             Self::PolicyApprovalRequired => Descriptor {
                 wire: "policy.approval_required",
                 blame: Blame::Policy,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 88,
-                operator_message: "Explicit human approval is required before this operation may proceed.",
+                specificity: 88,
+                operator_message: "Explicit approval is required before this operation may proceed.",
             },
             Self::Cancelled => Descriptor {
                 wire: "operation.cancelled",
                 blame: Blame::Input,
                 retry_hint: RetryHint::NotUnchanged,
                 lasts: Lasts::Attempt,
-                actionability: 40,
+                specificity: 40,
                 operator_message: "The operation was cancelled.",
             },
             Self::ProcessFailed => Descriptor {
@@ -304,7 +307,7 @@ impl Code {
                 blame: Blame::Unknown,
                 retry_hint: RetryHint::Unknown,
                 lasts: Lasts::Attempt,
-                actionability: 20,
+                specificity: 20,
                 operator_message: "The process exited unsuccessfully without a recognized diagnostic.",
             },
             Self::Unknown => Descriptor {
@@ -312,7 +315,7 @@ impl Code {
                 blame: Blame::Unknown,
                 retry_hint: RetryHint::Unknown,
                 lasts: Lasts::Attempt,
-                actionability: 10,
+                specificity: 10,
                 operator_message: "The operation failed without a recognized diagnostic.",
             },
         }
@@ -329,15 +332,6 @@ impl Code {
     pub fn parse(raw: &str) -> Option<Self> {
         let needle = raw.trim();
         Self::ALL.iter().copied().find(|c| c.as_str() == needle)
-    }
-
-    /// True when this condition reflects host/environment setup rather than transient model/input output.
-    #[must_use]
-    pub const fn is_environment_failure(self) -> bool {
-        matches!(
-            self,
-            Self::IsolationFailed | Self::LaunchMissing | Self::LaunchTooLarge
-        )
     }
 }
 

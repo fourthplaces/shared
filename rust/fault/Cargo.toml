@@ -7,8 +7,12 @@ publish.workspace = true
 rust-version = "1.85"
 description = "Pure, zero-I/O, domain-free failure classification, bounded evidence capture, audience-fenced wire views, and replay-safe recovery decisions."
 
+[features]
+default = ["disclosure"]
+disclosure = ["dep:disclosure"]
+
 [dependencies]
-disclosure = { path = "../disclosure" }
+disclosure = { path = "../disclosure", optional = true }
 serde.workspace = true
 
 [dev-dependencies]

@@ -32,7 +32,7 @@ impl Fault {
         self
     }
 
-    /// Fixed descriptor and policy tuple for this fault's [`Code`].
+    /// Fixed descriptor tuple for this fault's [`Code`].
     #[must_use]
     pub const fn descriptor(self) -> Descriptor {
         self.code.descriptor()
@@ -45,15 +45,27 @@ impl Fault {
     }
 }
 
+/// Optional transport-level numeric status code recorded alongside a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum StatusDetail {
+    /// Child process exit status code (e.g. `1`, `127`).
+    ExitCode(i32),
+    /// HTTP response status code (e.g. `401`, `429`, `502`).
+    HttpStatus(u16),
+    /// Operating-system error number (`errno` / `raw_os_error`).
+    OsError(i32),
+}
+
 /// How an individual candidate target in a fallback chain ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptOutcome {
-    /// Target was skipped before launch (for example, an open circuit breaker or disclosure fence).
+    /// Target was skipped before execution (for example, an open circuit breaker or disclosure fence).
     Skipped { fault: Fault },
     /// Target was attempted and failed.
     Failed {
         fault: Fault,
-        exit_code: Option<i32>,
+        status: Option<StatusDetail>,
         evidence: Option<EvidenceRef>,
     },
 }
@@ -67,10 +79,10 @@ impl AttemptOutcome {
     }
 
     #[must_use]
-    pub const fn exit_code(&self) -> Option<i32> {
+    pub const fn status(&self) -> Option<StatusDetail> {
         match self {
             Self::Skipped { .. } => None,
-            Self::Failed { exit_code, .. } => *exit_code,
+            Self::Failed { status, .. } => *status,
         }
     }
 
@@ -94,10 +106,17 @@ pub struct AttemptRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChainStop {
+    /// No candidate target satisfied eligibility constraints (policy, capability, or breaker state).
     NoEligibleTarget,
-    BudgetExhausted,
+    /// Retry count or time budget was exhausted before any target succeeded.
+    RetryBudgetExhausted,
+    /// Account balance or monetary spending limit prevented further attempts.
+    SpendingLimitReached,
+    /// Automated recovery stopped; operator intervention is required.
     NeedsOperator,
+    /// Side effects may have occurred; automatic replay is forbidden.
     UnsafeToReplay,
+    /// Caller or host cancelled the operation.
     Cancelled,
 }
 
@@ -114,26 +133,37 @@ impl RunFailure {
         Self { attempts, stop }
     }
 
-    /// Deterministically select the highest-actionability fault across recorded attempts, preferring
-    /// actual `Failed` attempts over pre-launch `Skipped` entries and authoritative classifications
-    /// (`Runtime` / `StructuredProtocol`) over advisory hints.
+    /// Deterministically select the primary fault across recorded attempts, preferring actual
+    /// `Failed` attempts over pre-launch `Skipped` entries, authoritative provenance over advisory
+    /// hints, and higher intrinsic [`crate::Descriptor::specificity`] over generic codes.
     #[must_use]
     pub fn primary_fault(&self) -> Fault {
+        self.primary_fault_by(|a| {
+            let f = a.outcome.fault();
+            let was_attempted = !matches!(a.outcome, AttemptOutcome::Skipped { .. });
+            (was_attempted, f.is_authoritative(), f.descriptor().specificity)
+        })
+    }
+
+    /// Select the primary fault using a caller-defined ranking key (highest key wins).
+    ///
+    /// When `attempts` is empty, falls back strictly to facts directly implied by [`Self::stop`]
+    /// without fabricating a specific policy or dependency fault.
+    #[must_use]
+    pub fn primary_fault_by<K: Ord>(&self, mut rank: impl FnMut(&AttemptRecord) -> K) -> Fault {
         self.attempts
             .iter()
-            .max_by_key(|a| {
-                let f = a.outcome.fault();
-                let was_attempted = !matches!(a.outcome, AttemptOutcome::Skipped { .. });
-                (was_attempted, f.is_authoritative(), f.descriptor().actionability)
-            })
+            .max_by_key(|a| rank(a))
             .map(|a| a.outcome.fault())
             .unwrap_or_else(|| match self.stop {
                 ChainStop::Cancelled => Fault::new(Code::Cancelled, Basis::Runtime),
-                ChainStop::NoEligibleTarget => Fault::new(Code::PolicyDisclosure, Basis::Unclassified),
-                ChainStop::BudgetExhausted => Fault::new(Code::PaymentRequired, Basis::Unclassified),
-                ChainStop::NeedsOperator | ChainStop::UnsafeToReplay => {
-                    Fault::new(Code::Unknown, Basis::Unclassified)
+                ChainStop::SpendingLimitReached => {
+                    Fault::new(Code::PaymentRequired, Basis::Unclassified)
                 }
+                ChainStop::NoEligibleTarget
+                | ChainStop::RetryBudgetExhausted
+                | ChainStop::NeedsOperator
+                | ChainStop::UnsafeToReplay => Fault::new(Code::Unknown, Basis::Unclassified),
             })
     }
 }

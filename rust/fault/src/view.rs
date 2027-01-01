@@ -1,9 +1,10 @@
+#[cfg(feature = "disclosure")]
 use disclosure::{Disclosed, DisclosurePolicy};
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 use crate::capture::EvidenceRef;
 use crate::code::{Basis, Blame, Code, Lasts, RetryHint};
-use crate::fault::{ChainStop, RunFailure};
+use crate::fault::{ChainStop, RunFailure, StatusDetail};
 
 /// Version of the outbound [`MemberView`] and [`OperatorView`] JSON wire contract.
 pub const WIRE_SCHEMA_VERSION: u16 = 1;
@@ -43,7 +44,7 @@ impl<'de> Deserialize<'de> for PublicReference {
     }
 }
 
-/// Trusted, operator-visible component label (e.g. `"Claude"`, `"Codex"`, `"Database"`).
+/// Trusted, operator-visible component label (e.g. `"Primary"`, `"Storage"`, `"Gateway"`).
 ///
 /// Must originate from trusted adapter metadata, never from raw stderr or untrusted input.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -142,29 +143,27 @@ impl MemberState {
         Self::Cancelled,
     ];
 
-    /// Fixed plain-English sentence for end users and shared channels (zero runtime strings).
+    /// Fixed neutral sentence for end users and shared channels (zero runtime strings or persona copy).
     #[must_use]
     pub const fn fixed_sentence(self) -> &'static str {
         match self {
             Self::WaitingForOperator => {
-                "I couldn't complete that request right now. An operator needs to restore service before it can continue."
+                "This operation cannot continue until an operator restores service."
             }
             Self::RetryScheduled => {
-                "The service is temporarily busy. Your request is queued to retry automatically."
+                "The service is temporarily busy. This operation is queued to retry automatically."
             }
             Self::NeedsConfirmation => {
-                "This request needs explicit confirmation before it can proceed."
+                "This operation requires explicit confirmation before proceeding."
             }
             Self::InputRejected => {
-                "This request couldn't be processed as written. Try shortening or rephrasing it."
+                "The submitted input was rejected and could not be processed."
             }
-            Self::Failed => {
-                "I couldn't complete that request right now. Please try again shortly."
-            }
+            Self::Failed => "This operation could not be completed. Please try again later.",
             Self::NotSaved => {
-                "I couldn't complete or save that request right now. Please try again shortly."
+                "This operation could not be completed or saved. Please try again later."
             }
-            Self::Cancelled => "That request was cancelled.",
+            Self::Cancelled => "This operation was cancelled.",
         }
     }
 }
@@ -284,7 +283,7 @@ pub struct OperatorAttemptView {
     lasts: Lasts,
     message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exit_code: Option<i32>,
+    status: Option<StatusDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,8 +327,8 @@ impl OperatorAttemptView {
     }
 
     #[must_use]
-    pub const fn exit_code(&self) -> Option<i32> {
-        self.exit_code
+    pub const fn status(&self) -> Option<StatusDetail> {
+        self.status
     }
 
     #[must_use]
@@ -351,7 +350,7 @@ impl<'de> Deserialize<'de> for OperatorAttemptView {
             code: Code,
             basis: Basis,
             #[serde(default)]
-            exit_code: Option<i32>,
+            status: Option<StatusDetail>,
             #[serde(default)]
             retry_after_ms: Option<u32>,
             #[serde(default)]
@@ -368,7 +367,7 @@ impl<'de> Deserialize<'de> for OperatorAttemptView {
             retry_hint: desc.retry_hint,
             lasts: desc.lasts,
             message: desc.operator_message,
-            exit_code: wire.exit_code,
+            status: wire.status,
             retry_after_ms: wire.retry_after_ms,
             evidence_ref: wire.evidence_ref,
         })
@@ -517,7 +516,7 @@ pub fn project_operator(
                 retry_hint: d.retry_hint,
                 lasts: d.lasts,
                 message: d.operator_message,
-                exit_code: a.outcome.exit_code(),
+                status: a.outcome.status(),
                 retry_after_ms: f.retry_after_ms,
                 evidence_ref: a.outcome.evidence().cloned(),
             }
@@ -539,13 +538,15 @@ pub fn project_operator(
 /// Policy-bound outbound report wrapper ensuring [`DisclosurePolicy`] survives projection.
 ///
 /// Redacting or projecting into [`MemberView`] or [`OperatorView`] never downgrades a `LocalOnly`
-/// policy; callers still pass `ScopedReport<V>` through [`disclosure::Exportable::authorize`].
+/// policy; callers still pass `ScopedReport<V>` through `disclosure::Exportable::authorize`.
+#[cfg(feature = "disclosure")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedReport<V> {
     policy: DisclosurePolicy,
     view: V,
 }
 
+#[cfg(feature = "disclosure")]
 impl<V> ScopedReport<V> {
     #[must_use]
     pub fn new(policy: DisclosurePolicy, view: V) -> Self {
@@ -563,6 +564,7 @@ impl<V> ScopedReport<V> {
     }
 }
 
+#[cfg(feature = "disclosure")]
 impl<V> Disclosed for ScopedReport<V> {
     fn disclosure(&self) -> &DisclosurePolicy {
         &self.policy

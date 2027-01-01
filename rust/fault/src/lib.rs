@@ -8,15 +8,21 @@
 //! ## Compile-Time Privacy & Anti-Leak Proofs
 //!
 //! ```compile_fail,E0277
-//! // `Fault` intentionally has no `Display` impl: formatting a raw fault into a chat surface fails to compile.
+//! // `Fault` intentionally has no `Display` impl: formatting a raw fault into a user surface fails to compile.
 //! fn assert_display<T: std::fmt::Display>() {}
 //! assert_display::<fault::Fault>();
 //! ```
 //!
 //! ```compile_fail,E0277
-//! // `Evidence` does not implement `disclosure::Disclosed`, so `Exportable::authorize` rejects it at compile time.
-//! fn assert_disclosed<T: disclosure::Disclosed>() {}
-//! assert_disclosed::<fault::Evidence>();
+//! // `Evidence` intentionally does not implement `Serialize`, preventing accidental JSON/telemetry export.
+//! fn assert_serialize<T: serde::Serialize>() {}
+//! assert_serialize::<fault::Evidence>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // `EvidencePayload` intentionally does not implement `Serialize`, preventing raw payload export.
+//! fn assert_serialize<T: serde::Serialize>() {}
+//! assert_serialize::<fault::EvidencePayload>();
 //! ```
 //!
 //! ```compile_fail,E0277
@@ -24,6 +30,16 @@
 //! fn assert_serialize<T: serde::Serialize>() {}
 //! assert_serialize::<fault::CapturedStream>();
 //! ```
+#![cfg_attr(
+    feature = "disclosure",
+    doc = r#"
+```compile_fail,E0277
+// `Evidence` does not implement `disclosure::Disclosed`, so `Exportable::authorize` rejects it at compile time.
+fn assert_disclosed<T: disclosure::Disclosed>() {}
+assert_disclosed::<fault::Evidence>();
+```
+"#
+)]
 
 mod capture;
 mod code;
@@ -31,19 +47,22 @@ mod fault;
 mod recovery;
 mod view;
 
-pub use capture::{Capture, CaptureEnd, CapturedStream, Evidence, EvidenceRef};
+pub use capture::{Capture, CaptureEnd, CapturedStream, Evidence, EvidencePayload, EvidenceRef};
 pub use code::{Basis, Blame, Code, Descriptor, Lasts, RetryHint};
-pub use fault::{AttemptOutcome, AttemptRecord, ChainStop, Fault, RunFailure};
-pub use recovery::{decide_next, NextAction, RecoveryInput, ReplaySafety};
+pub use fault::{AttemptOutcome, AttemptRecord, ChainStop, Fault, RunFailure, StatusDetail};
+pub use recovery::{decide_next, NextAction, RecoveryInput, RecoveryPolicy, ReplaySafety};
+#[cfg(feature = "disclosure")]
+pub use view::ScopedReport;
 pub use view::{
     project_member, project_operator, ActionRef, ActionView, ComponentLabel, MemberActionKind,
     MemberState, MemberView, OperatorActionKind, OperatorAttemptView, OperatorView,
-    PublicReference, ScopedReport, WIRE_SCHEMA_VERSION,
+    PublicReference, WIRE_SCHEMA_VERSION,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "disclosure")]
     use disclosure::{BoundaryId, Destination, DisclosurePolicy, Exportable};
 
     #[test]
@@ -63,10 +82,12 @@ mod tests {
             assert_eq!(json.as_deref(), Some(format!("\"{}\"", desc.wire).as_str()));
         }
         assert_eq!(Code::parse("nonexistent.code"), None);
+        // Per-resource authorization denials must not trip a dependency-wide breaker by default.
+        assert_eq!(Code::AccessDenied.descriptor().lasts, Lasts::Attempt);
     }
 
     #[test]
-    fn capture_preserves_exact_bytes_under_limit_and_head_plus_tail_above_limit() {
+    fn capture_preserves_exact_bytes_and_evidence_supports_process_response_and_stream() {
         let mut small = Capture::new(8, 8);
         small.push(b"hello ");
         small.push(b"world");
@@ -89,10 +110,51 @@ mod tests {
         assert_eq!(trunc.omitted_bytes(), 10);
         assert!(trunc.was_truncated());
         assert!(trunc.local_lossy_preview().contains("10 bytes omitted"));
+
+        let proc_ev = Evidence::process(
+            EvidenceRef::new("ev_proc").unwrap_or_else(|| unreachable!()),
+            done.clone(),
+            trunc.clone(),
+            Some(1),
+            None,
+            None,
+        );
+        assert!(matches!(
+            proc_ev.payload(),
+            EvidencePayload::Process {
+                exit_code: Some(1),
+                ..
+            }
+        ));
+
+        let resp_ev = Evidence::response(
+            EvidenceRef::new("ev_http").unwrap_or_else(|| unreachable!()),
+            Some(502),
+            done.clone(),
+            Some("bad_gateway"),
+        );
+        assert!(matches!(
+            resp_ev.payload(),
+            EvidencePayload::Response {
+                status_code: Some(502),
+                ..
+            }
+        ));
+        assert_eq!(resp_ev.hint_id(), Some("bad_gateway"));
+
+        let stream_ev = Evidence::stream(
+            EvidenceRef::new("ev_stream").unwrap_or_else(|| unreachable!()),
+            trunc,
+            None,
+        );
+        assert!(matches!(
+            stream_ev.payload(),
+            EvidencePayload::Stream { .. }
+        ));
     }
 
     #[test]
-    fn member_view_satisfies_noninterference_and_exhaustive_shape_contract() {
+    fn member_view_satisfies_noninterference_and_persona_free_contract() {
         let ref_a = PublicReference::new("r_7m4q").unwrap_or_else(|| unreachable!());
         let ref_b = PublicReference::new("r_7m4q").unwrap_or_else(|| unreachable!());
         let act_a = ActionView::new(
@@ -104,15 +166,13 @@ mod tests {
             MemberActionKind::ViewStatus,
         );
 
-        // Two completely different internal failure histories produce bit-for-bit identical MemberView JSON.
         let view_a = project_member(ref_a, MemberState::WaitingForOperator, vec![act_a]);
         let view_b = project_member(ref_b, MemberState::WaitingForOperator, vec![act_b]);
-        let json_a = serde_json::to_string(&view_a).ok();
-        let json_b = serde_json::to_string(&view_b).ok();
-        assert_eq!(json_a, json_b);
+        assert_eq!(serde_json::to_string(&view_a).ok(), serde_json::to_string(&view_b).ok());
 
-        // Snapshot-check every single MemberState shape: zero internal/secret keys can appear.
         for &state in MemberState::ALL {
+            let sentence = state.fixed_sentence();
+            assert!(!sentence.starts_with("I "), "member copy must be persona-free: {sentence}");
             let mv = project_member(
                 PublicReference::new("r_test").unwrap_or_else(|| unreachable!()),
                 state,
@@ -132,12 +192,13 @@ mod tests {
                 assert_eq!(map.get("schema").and_then(serde_json::Value::as_u64), Some(1));
                 assert_eq!(
                     map.get("message").and_then(serde_json::Value::as_str),
-                    Some(state.fixed_sentence())
+                    Some(sentence)
                 );
             }
         }
     }
 
+    #[cfg(feature = "disclosure")]
     #[test]
     fn operator_view_preserves_attempt_history_and_disclosure_blocks_local_only() {
         let failure = RunFailure::new(
@@ -146,7 +207,7 @@ mod tests {
                     component: ComponentLabel::new("Primary").unwrap_or_else(|| unreachable!()),
                     outcome: AttemptOutcome::Failed {
                         fault: Fault::new(Code::AuthRejected, Basis::StructuredProtocol),
-                        exit_code: Some(1),
+                        status: Some(StatusDetail::HttpStatus(401)),
                         evidence: EvidenceRef::new("ev_1"),
                     },
                 },
@@ -154,7 +215,7 @@ mod tests {
                     component: ComponentLabel::new("Secondary").unwrap_or_else(|| unreachable!()),
                     outcome: AttemptOutcome::Failed {
                         fault: Fault::new(Code::LaunchTooLarge, Basis::Runtime),
-                        exit_code: None,
+                        status: Some(StatusDetail::OsError(7)),
                         evidence: None,
                     },
                 },
@@ -162,7 +223,7 @@ mod tests {
                     component: ComponentLabel::new("Tertiary").unwrap_or_else(|| unreachable!()),
                     outcome: AttemptOutcome::Failed {
                         fault: Fault::new(Code::ProcessFailed, Basis::Unclassified),
-                        exit_code: Some(1),
+                        status: Some(StatusDetail::ExitCode(1)),
                         evidence: EvidenceRef::new("ev_3"),
                     },
                 },
@@ -181,8 +242,11 @@ mod tests {
         );
         assert_eq!(op.primary_code(), Code::AuthRejected);
         assert_eq!(op.attempts().len(), 3);
+        assert_eq!(
+            op.attempts().first().and_then(OperatorAttemptView::status),
+            Some(StatusDetail::HttpStatus(401))
+        );
 
-        // LocalOnly disclosure MUST survive projection and block external export.
         let local = DisclosurePolicy::local_only(
             BoundaryId::new("hub:local").unwrap_or_else(|_| unreachable!()),
         );
@@ -192,24 +256,40 @@ mod tests {
     }
 
     #[test]
-    fn decide_next_enforces_replay_safety_isolation_and_provenance() {
+    fn decide_next_enforces_invariants_and_honors_explicit_recovery_policy() {
         let safe_input = RecoveryInput {
             replay_safety: ReplaySafety::Safe,
             has_next_eligible_target: true,
             remaining_budget_ms: 10_000,
             default_backoff_ms: 1_000,
             same_target_retries_left: 2,
+            policy: RecoveryPolicy::fail_closed(),
         };
         let unsafe_input = RecoveryInput {
             replay_safety: ReplaySafety::NeedsReconciliation,
             ..safe_input
         };
 
-        // 1. Unsafe replay NEVER retries or switches target, even on authoritative rate limit.
+        // 1. Unsafe replay NEVER retries or switches target, even on authoritative rate limit or isolation failure.
         assert_eq!(
             decide_next(
                 Fault::new(Code::RateLimited, Basis::StructuredProtocol).with_retry_after_ms(500),
                 unsafe_input
+            ),
+            NextAction::ParkForOperator {
+                stop: ChainStop::UnsafeToReplay
+            }
+        );
+        assert_eq!(
+            decide_next(
+                Fault::new(Code::IsolationFailed, Basis::Runtime),
+                RecoveryInput {
+                    policy: RecoveryPolicy {
+                        fallback_on_isolation_failure: true,
+                        ..RecoveryPolicy::fail_closed()
+                    },
+                    ..unsafe_input
+                }
             ),
             NextAction::ParkForOperator {
                 stop: ChainStop::UnsafeToReplay
@@ -234,7 +314,7 @@ mod tests {
             NextAction::TryNextTarget
         );
 
-        // 4. Authoritative IsolationFailed NEVER retries or falls back; advisory TextHint does NOT halt the chain!
+        // 4. Isolation fallback is fail-closed by default, opt-in for multi-node topologies.
         assert_eq!(
             decide_next(Fault::new(Code::IsolationFailed, Basis::Runtime), safe_input),
             NextAction::ParkForOperator {
@@ -243,30 +323,93 @@ mod tests {
         );
         assert_eq!(
             decide_next(
-                Fault::new(Code::IsolationFailed, Basis::TextHint),
-                safe_input
+                Fault::new(Code::IsolationFailed, Basis::Runtime),
+                RecoveryInput {
+                    policy: RecoveryPolicy {
+                        fallback_on_isolation_failure: true,
+                        ..RecoveryPolicy::fail_closed()
+                    },
+                    ..safe_input
+                }
             ),
             NextAction::TryNextTarget
         );
 
-        // 5. Auth rejection switches to next eligible target when safe, otherwise parks.
+        // 5. Input rejection stops by default, falls back when heterogeneous targets are enabled.
         assert_eq!(
             decide_next(
-                Fault::new(Code::AuthRejected, Basis::StructuredProtocol),
+                Fault::new(Code::InputRejected, Basis::StructuredProtocol),
                 safe_input
             ),
-            NextAction::TryNextTarget
+            NextAction::Stop {
+                stop: ChainStop::NoEligibleTarget
+            }
         );
         assert_eq!(
             decide_next(
-                Fault::new(Code::AuthRejected, Basis::StructuredProtocol),
+                Fault::new(Code::InputRejected, Basis::StructuredProtocol),
                 RecoveryInput {
-                    has_next_eligible_target: false,
+                    policy: RecoveryPolicy {
+                        fallback_on_input_rejected: true,
+                        ..RecoveryPolicy::fail_closed()
+                    },
                     ..safe_input
+                }
+            ),
+            NextAction::TryNextTarget
+        );
+
+        // 6. Terminal unclassified errors stop in fail-closed mode, park in operator-managed mode.
+        let no_more = RecoveryInput {
+            has_next_eligible_target: false,
+            same_target_retries_left: 0,
+            ..safe_input
+        };
+        assert_eq!(
+            decide_next(Fault::new(Code::Unknown, Basis::Unclassified), no_more),
+            NextAction::Stop {
+                stop: ChainStop::NoEligibleTarget
+            }
+        );
+        assert_eq!(
+            decide_next(
+                Fault::new(Code::Unknown, Basis::Unclassified),
+                RecoveryInput {
+                    policy: RecoveryPolicy::operator_managed(),
+                    ..no_more
                 }
             ),
             NextAction::ParkForOperator {
                 stop: ChainStop::NeedsOperator
+            }
+        );
+
+        // 7. Spending limit vs retry budget vs disclosure policy stay distinct.
+        assert_eq!(
+            decide_next(
+                Fault::new(Code::PaymentRequired, Basis::StructuredProtocol),
+                no_more
+            ),
+            NextAction::ParkForOperator {
+                stop: ChainStop::SpendingLimitReached
+            }
+        );
+        assert_eq!(
+            decide_next(
+                Fault::new(Code::RateLimited, Basis::StructuredProtocol),
+                no_more
+            ),
+            NextAction::Stop {
+                stop: ChainStop::RetryBudgetExhausted
+            }
+        );
+        assert_eq!(
+            decide_next(
+                Fault::new(Code::PolicyDisclosure, Basis::Runtime),
+                no_more
+            ),
+            NextAction::Stop {
+                stop: ChainStop::NoEligibleTarget
             }
         );
     }
@@ -286,7 +429,6 @@ mod tests {
             serde_json::from_str(&mv_json).unwrap_or_else(|_| unreachable!());
         assert_eq!(mv, mv_back);
 
-        // Tampering with `message` on the wire MUST NOT inject attacker text into MemberView.
         let tampered_mv = r#"{"schema":1,"reference":"r_wire1","state":"failed","message":"LEAK /tmp/secret","actions":[]}"#;
         let parsed_mv: MemberView =
             serde_json::from_str(tampered_mv).unwrap_or_else(|_| unreachable!());
@@ -297,7 +439,7 @@ mod tests {
                 component: ComponentLabel::new("Primary").unwrap_or_else(|| unreachable!()),
                 outcome: AttemptOutcome::Failed {
                     fault: Fault::new(Code::AuthRejected, Basis::StructuredProtocol),
-                    exit_code: Some(1),
+                    status: Some(StatusDetail::HttpStatus(401)),
                     evidence: EvidenceRef::new("ev_9"),
                 },
             }],
@@ -317,7 +459,6 @@ mod tests {
             serde_json::from_str(&ov_json).unwrap_or_else(|_| unreachable!());
         assert_eq!(ov, ov_back);
 
-        // Tampering with primary_message / attempt message on the wire is ignored.
         let tampered_ov = ov_json.replace(
             Code::AuthRejected.descriptor().operator_message,
             "INJECTED PROSE",
@@ -334,7 +475,6 @@ mod tests {
             Some(Code::AuthRejected.descriptor().operator_message)
         );
 
-        // Future/unknown wire Code values degrade cleanly to `Code::Unknown` instead of failing decode!
         let future_code_json = ov_json.replace("\"auth.rejected\"", "\"future.new_code\"");
         let parsed_future: OperatorView =
             serde_json::from_str(&future_code_json).unwrap_or_else(|_| unreachable!());
@@ -342,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_fault_prefers_failed_over_skipped_and_component_label_forbids_slashes() {
+    fn primary_fault_prefers_failed_supports_custom_rank_and_never_fabricates_policy() {
         let rf = RunFailure::new(
             vec![
                 AttemptRecord {
@@ -355,7 +495,7 @@ mod tests {
                     component: ComponentLabel::new("Local").unwrap_or_else(|| unreachable!()),
                     outcome: AttemptOutcome::Failed {
                         fault: Fault::new(Code::ProcessFailed, Basis::Unclassified),
-                        exit_code: Some(1),
+                        status: Some(StatusDetail::ExitCode(1)),
                         evidence: None,
                     },
                 },
@@ -364,13 +504,20 @@ mod tests {
         );
         assert_eq!(rf.primary_fault().code, Code::ProcessFailed);
 
-        let empty_policy = RunFailure::new(Vec::new(), ChainStop::NoEligibleTarget);
-        assert_eq!(empty_policy.primary_fault().basis, Basis::Unclassified);
-        let empty_budget = RunFailure::new(Vec::new(), ChainStop::BudgetExhausted);
-        assert_eq!(empty_budget.primary_fault().basis, Basis::Unclassified);
+        // Custom ranking lets hosts prioritize skipped policy reasons if desired.
+        let policy_first = rf.primary_fault_by(|a| a.outcome.fault().code == Code::PolicyDisclosure);
+        assert_eq!(policy_first.code, Code::PolicyDisclosure);
 
-        assert!(ComponentLabel::new("Claude").is_some());
-        assert!(ComponentLabel::new("claude/opus").is_none());
+        // Empty `NoEligibleTarget` / `RetryBudgetExhausted` must NOT fabricate `PolicyDisclosure` or `PaymentRequired`.
+        let empty_none = RunFailure::new(Vec::new(), ChainStop::NoEligibleTarget);
+        assert_eq!(empty_none.primary_fault().code, Code::Unknown);
+        let empty_retry = RunFailure::new(Vec::new(), ChainStop::RetryBudgetExhausted);
+        assert_eq!(empty_retry.primary_fault().code, Code::Unknown);
+        let empty_spend = RunFailure::new(Vec::new(), ChainStop::SpendingLimitReached);
+        assert_eq!(empty_spend.primary_fault().code, Code::PaymentRequired);
+
+        assert!(ComponentLabel::new("Primary").is_some());
+        assert!(ComponentLabel::new("primary/sub").is_none());
         assert!(ComponentLabel::new("/etc/passwd").is_none());
         assert!(ComponentLabel::new("..").is_none());
     }

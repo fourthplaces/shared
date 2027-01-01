@@ -1,7 +1,7 @@
 # `fault`
 
 Pure, zero-I/O, domain-free failure taxonomy (`unsafe_code = "forbid"` via workspace lints),
-bounded stream capture, audience-fenced outbound views, and replay-safe recovery policy.
+bounded stream capture, audience-fenced outbound views, and replay-safe recovery decisions.
 
 ## Core Rule
 
@@ -10,22 +10,21 @@ bounded stream capture, audience-fenced outbound views, and replay-safe recovery
 
 ## Guarantees
 
-1. **Zero domain coupling:** Contains no vendor names, CLI stderr regexes, database schemas, OAuth
-   flows, or UI widgets. Works identically for subprocesses, HTTP APIs, sandboxes, build tools, or
-   background jobs.
-2. **Code is the registry:** `Code` + exhaustive `Code::descriptor(self)` define every stable wire
-   slug, fixed operator description, and policy tuple. Callers branch on the small frozen policy
-   enums (`Blame`, `RetryHint`, `Lasts`, `Basis`), never on `Code`.
-3. **Compile-time anti-leak boundaries:**
+1. **Zero domain or persona coupling:** Contains no vendor names, CLI stderr regexes, chatbot
+   personas, database schemas, OAuth flows, or UI widgets. Works identically for child processes,
+   HTTP/RPC proxies, sandboxes, build tools, or background jobs.
+2. **Transport-agnostic evidence & status:** `EvidencePayload::{Process, Response, Stream}` and
+   `StatusDetail::{ExitCode, HttpStatus, OsError}` model both process and network failures cleanly.
+3. **Explicit host policy:** Universal safety invariants (`Cancelled`, `ReplaySafety::NeedsReconciliation`,
+   and `Basis::is_authoritative` gating) are enforced unconditionally in `decide_next`; topology and
+   service choices (`fallback_on_isolation_failure`, `fallback_on_input_rejected`,
+   `park_unknown_for_operator`) are explicit fields on `RecoveryPolicy`.
+4. **Compile-time anti-leak boundaries:**
    - `Fault` is a tiny `Copy` value with **no `Display` implementation** (`format!("{fault}")` does
      not compile).
-   - `CapturedStream` and `Evidence` intentionally implement **neither `Serialize`, `Debug`,
-     `Display`, nor `disclosure::Disclosed`**, so raw diagnostics cannot be accidentally serialized
-     or passed to `disclosure::Exportable::authorize`.
+   - `CapturedStream`, `EvidencePayload`, and `Evidence` intentionally implement **neither
+     `Serialize`, `Debug`, `Display`, nor `disclosure::Disclosed`**.
    - `MemberView` has zero fields capable of holding runtime strings, paths, codes, or operator
-     actions, and `project_member` does not even accept a `RunFailure`.
-4. **Provenance & replay safety:**
-   - `Basis::{Runtime, StructuredProtocol}` may drive automated recovery; `TextHint` and
-     `Unclassified` never drive blind retries.
-   - `decide_next` requires explicit `ReplaySafety::Safe` before permitting `RetrySame` or
-     `TryNextTarget`.
+     actions, and `project_member` does not accept a `RunFailure`.
+5. **Optional `disclosure` integration:** Default feature `disclosure` provides `ScopedReport<V>`
+   implementing `disclosure::Disclosed`; disable default features for `serde`-only usage.

@@ -10,11 +10,11 @@ pub enum CaptureEnd {
     DrainDeadline,
 }
 
-/// Bounded head-plus-tail byte capture of a child stream (`stdout` or `stderr`).
+/// Bounded head-plus-tail byte capture of a diagnostic byte stream (process output, HTTP body, etc.).
 ///
 /// Intentionally does **not** implement `Serialize`, `Debug`, `Display`, or `disclosure::Disclosed`:
-/// raw process output stays strictly on the local host and cannot accidentally leak into wire DTOs,
-/// logs, or exported payloads.
+/// raw diagnostic output stays strictly on the local host and cannot accidentally leak into wire
+/// DTOs, logs, or exported payloads.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapturedStream {
     head: Vec<u8>,
@@ -206,17 +206,34 @@ impl<'de> Deserialize<'de> for EvidenceRef {
     }
 }
 
+/// Transport-specific local-only diagnostic payload captured for a failed attempt.
+///
+/// Intentionally implements **neither** `Serialize`, `Debug`, `Display`, nor `disclosure::Disclosed`.
+pub enum EvidencePayload {
+    /// Child process streams and exit metadata.
+    Process {
+        stdout: CapturedStream,
+        stderr: CapturedStream,
+        exit_code: Option<i32>,
+        os_error: Option<i32>,
+    },
+    /// HTTP, RPC, or network response payload.
+    Response {
+        status_code: Option<u16>,
+        body: CapturedStream,
+    },
+    /// Single bounded diagnostic stream for other transports.
+    Stream { stream: CapturedStream },
+}
+
 /// Strictly local-only diagnostic evidence bundle captured for an attempt.
 ///
 /// Intentionally implements **neither** `Serialize`, `Debug`, `Display`, nor
-/// [`disclosure::Disclosed`]. It cannot be exported via [`disclosure::Exportable::authorize`]
+/// `disclosure::Disclosed`. It cannot be exported via `disclosure::Exportable::authorize`
 /// or accidentally formatted into external surfaces.
 pub struct Evidence {
     reference: EvidenceRef,
-    stdout: CapturedStream,
-    stderr: CapturedStream,
-    exit_code: Option<i32>,
-    os_error: Option<i32>,
+    payload: EvidencePayload,
     hint_id: Option<&'static str>,
 }
 
@@ -224,20 +241,61 @@ impl Evidence {
     #[must_use]
     pub fn new(
         reference: EvidenceRef,
+        payload: EvidencePayload,
+        hint_id: Option<&'static str>,
+    ) -> Self {
+        Self {
+            reference,
+            payload,
+            hint_id,
+        }
+    }
+
+    /// Construct process-execution diagnostic evidence (`stdout`, `stderr`, exit status, OS errno).
+    #[must_use]
+    pub fn process(
+        reference: EvidenceRef,
         stdout: CapturedStream,
         stderr: CapturedStream,
         exit_code: Option<i32>,
         os_error: Option<i32>,
         hint_id: Option<&'static str>,
     ) -> Self {
-        Self {
+        Self::new(
             reference,
-            stdout,
-            stderr,
-            exit_code,
-            os_error,
+            EvidencePayload::Process {
+                stdout,
+                stderr,
+                exit_code,
+                os_error,
+            },
             hint_id,
-        }
+        )
+    }
+
+    /// Construct HTTP/RPC response diagnostic evidence.
+    #[must_use]
+    pub fn response(
+        reference: EvidenceRef,
+        status_code: Option<u16>,
+        body: CapturedStream,
+        hint_id: Option<&'static str>,
+    ) -> Self {
+        Self::new(
+            reference,
+            EvidencePayload::Response { status_code, body },
+            hint_id,
+        )
+    }
+
+    /// Construct generic single-stream diagnostic evidence.
+    #[must_use]
+    pub fn stream(
+        reference: EvidenceRef,
+        stream: CapturedStream,
+        hint_id: Option<&'static str>,
+    ) -> Self {
+        Self::new(reference, EvidencePayload::Stream { stream }, hint_id)
     }
 
     #[must_use]
@@ -246,23 +304,8 @@ impl Evidence {
     }
 
     #[must_use]
-    pub fn stdout(&self) -> &CapturedStream {
-        &self.stdout
-    }
-
-    #[must_use]
-    pub fn stderr(&self) -> &CapturedStream {
-        &self.stderr
-    }
-
-    #[must_use]
-    pub const fn exit_code(&self) -> Option<i32> {
-        self.exit_code
-    }
-
-    #[must_use]
-    pub const fn os_error(&self) -> Option<i32> {
-        self.os_error
+    pub fn payload(&self) -> &EvidencePayload {
+        &self.payload
     }
 
     #[must_use]
