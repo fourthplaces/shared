@@ -42,12 +42,14 @@ assert_disclosed::<fault::Evidence>();
 )]
 
 mod capture;
+mod classify;
 mod code;
 mod fault;
 mod recovery;
 mod view;
 
 pub use capture::{Capture, CaptureEnd, CapturedStream, Evidence, EvidencePayload, EvidenceRef};
+pub use classify::{classify_http_status, classify_spawn_error, parse_retry_after_ms};
 pub use code::{Basis, Blame, Code, Descriptor, Lasts, RetryHint};
 pub use fault::{AttemptOutcome, AttemptRecord, ChainStop, Fault, RunFailure, StatusDetail};
 pub use recovery::{decide_next, NextAction, RecoveryInput, RecoveryPolicy, ReplaySafety};
@@ -520,5 +522,57 @@ mod tests {
         assert!(ComponentLabel::new("primary/sub").is_none());
         assert!(ComponentLabel::new("/etc/passwd").is_none());
         assert!(ComponentLabel::new("..").is_none());
+    }
+
+    #[test]
+    fn standard_spawn_and_http_classifiers_cover_posix_and_rfc9110() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing bin");
+        let (f_nf, _) = classify_spawn_error(&not_found);
+        assert_eq!(f_nf, Fault::new(Code::LaunchMissing, Basis::Runtime));
+
+        #[cfg(unix)]
+        {
+            let e2big = std::io::Error::from_raw_os_error(7);
+            let (f_big, st_big) = classify_spawn_error(&e2big);
+            assert_eq!(f_big, Fault::new(Code::LaunchTooLarge, Basis::Runtime));
+            assert_eq!(st_big, Some(StatusDetail::OsError(7)));
+        }
+
+        assert_eq!(parse_retry_after_ms(" 42 "), Some(42_000));
+        assert_eq!(parse_retry_after_ms("0"), Some(0));
+        assert_eq!(parse_retry_after_ms(""), None);
+        assert_eq!(parse_retry_after_ms("-5"), None);
+        assert_eq!(parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+
+        assert_eq!(classify_http_status(200, None), None);
+        assert_eq!(classify_http_status(302, None), None);
+        assert_eq!(
+            classify_http_status(401, None),
+            Some(Fault::new(Code::AuthRejected, Basis::StructuredProtocol))
+        );
+        assert_eq!(
+            classify_http_status(402, None),
+            Some(Fault::new(Code::PaymentRequired, Basis::StructuredProtocol))
+        );
+        assert_eq!(
+            classify_http_status(403, None),
+            Some(Fault::new(Code::AccessDenied, Basis::StructuredProtocol))
+        );
+        assert_eq!(
+            classify_http_status(413, None),
+            Some(Fault::new(Code::InputTooLarge, Basis::StructuredProtocol))
+        );
+        assert_eq!(
+            classify_http_status(429, Some(30_000)),
+            Some(Fault::new(Code::RateLimited, Basis::StructuredProtocol).with_retry_after_ms(30_000))
+        );
+        assert_eq!(
+            classify_http_status(503, Some(5_000)),
+            Some(Fault::new(Code::Unavailable, Basis::StructuredProtocol).with_retry_after_ms(5_000))
+        );
+        assert_eq!(
+            classify_http_status(418, None),
+            Some(Fault::new(Code::Unknown, Basis::Unclassified))
+        );
     }
 }
