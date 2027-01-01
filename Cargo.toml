@@ -11,6 +11,7 @@ members = [
     "rust/disclosure",
     "rust/durable",
     "rust/durable/derive",
+    "rust/fault",
     "rust/keyframe",
     "rust/live-view",
     "rust/os-cage",

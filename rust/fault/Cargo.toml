@@ -1,0 +1,18 @@
+[package]
+name = "fault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.85"
+description = "Pure, zero-I/O, domain-free failure classification, bounded evidence capture, audience-fenced wire views, and replay-safe recovery decisions."
+
+[dependencies]
+disclosure = { path = "../disclosure" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
