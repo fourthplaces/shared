@@ -44,6 +44,13 @@ assert_disclosed::<fault::Evidence>();
 fn assert_serialize<T: serde::Serialize>() {}
 assert_serialize::<fault::ScopedReport<fault::OperatorView>>();
 ```
+
+```compile_fail,E0277
+// `ScopedReport` is sealed to `OutboundView` (`MemberView` / `OperatorView`), so `Evidence` cannot be wrapped.
+fn wrap_evidence(p: disclosure::DisclosurePolicy, e: fault::Evidence) {
+    let _ = fault::ScopedReport::new(p, e);
+}
+```
 "#
 )]
 
@@ -62,7 +69,7 @@ pub use fault::{
 };
 pub use recovery::{decide_next, NextAction, RecoveryInput, RecoveryPolicy, ReplaySafety};
 #[cfg(feature = "disclosure")]
-pub use view::ScopedReport;
+pub use view::{OutboundView, ScopedReport};
 pub use view::{
     project_member, project_operator, project_operator_with_primary, ActionRef, ActionView,
     MemberActionKind, MemberState, MemberView, OperatorActionKind, OperatorAttemptView,
@@ -114,6 +121,8 @@ mod tests {
         });
         assert_eq!(scrubbed.observed_bytes(), payload.len() as u64);
         assert_eq!(scrubbed.omitted_bytes(), 0);
+        assert!(scrubbed.was_transformed());
+        assert_eq!(scrubbed.complete_bytes(), None);
         assert_eq!(scrubbed.local_lossy_preview(), "ab[REDACTED]def");
 
         // Truncated streams or ReadFailed/DrainDeadline MUST return `None` from `complete_bytes()`.
@@ -277,6 +286,11 @@ mod tests {
         let ext = Destination::external("chat:room").unwrap_or_else(|_| unreachable!());
 
         let local_scoped = ScopedReport::new(DisclosurePolicy::local_only(origin.clone()), op.clone());
+        let debug_text = format!("{local_scoped:?}");
+        assert_eq!(debug_text, "ScopedReport(..)");
+        assert!(!debug_text.contains("Primary"));
+        assert!(!debug_text.contains("r_7m4q"));
+        assert!(!debug_text.contains("ev_1"));
         assert!(Exportable::authorize(local_scoped, &ext).is_err());
 
         let allowed_scoped = ScopedReport::new(
@@ -368,6 +382,23 @@ mod tests {
                 }
             ),
             NextAction::TryNextTarget
+        );
+
+        // 4b. OutputTooLarge stops fail-closed even when `fallback_on_input_too_large` is enabled.
+        assert_eq!(
+            decide_next(
+                Fault::new(Code::OutputTooLarge, Basis::Runtime),
+                RecoveryInput {
+                    policy: RecoveryPolicy {
+                        fallback_on_input_too_large: true,
+                        ..RecoveryPolicy::fail_closed()
+                    },
+                    ..safe_input
+                }
+            ),
+            NextAction::Stop {
+                stop: ChainStop::TargetsExhausted
+            }
         );
 
         // 5. TextHint InputRejected does not hijack automation inconsistently.

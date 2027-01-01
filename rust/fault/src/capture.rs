@@ -22,6 +22,7 @@ pub struct CapturedStream {
     observed_bytes: u64,
     omitted_bytes: u64,
     end: CaptureEnd,
+    transformed: bool,
 }
 
 impl CapturedStream {
@@ -61,15 +62,22 @@ impl CapturedStream {
         self.omitted_bytes > 0
     }
 
-    /// Return the exact, unmodified stream bytes **only** when zero bytes were omitted and capture
-    /// reached [`CaptureEnd::Eof`].
+    /// True when retained bytes have been transformed (e.g. redacted) after capture.
+    #[must_use]
+    pub const fn was_transformed(&self) -> bool {
+        self.transformed
+    }
+
+    /// Return the exact, unmodified stream bytes **only** when zero bytes were omitted, capture
+    /// reached [`CaptureEnd::Eof`], and retained bytes have not been transformed via
+    /// [`Self::map_bytes_preserving_meta`].
     ///
     /// Protocol parsers (JSON, RPC frames, structured stdout) MUST use this method instead of
-    /// [`Self::local_lossy_preview`], ensuring truncation or read/drain errors can never silently
-    /// corrupt or masquerade as malformed protocol output.
+    /// [`Self::local_lossy_preview`], ensuring truncation, transformation, or read/drain errors
+    /// can never silently corrupt or masquerade as malformed protocol output.
     #[must_use]
     pub fn complete_bytes(&self) -> Option<Vec<u8>> {
-        if self.omitted_bytes > 0 || !matches!(self.end, CaptureEnd::Eof) {
+        if self.transformed || self.omitted_bytes > 0 || !matches!(self.end, CaptureEnd::Eof) {
             return None;
         }
         let mut exact = Vec::with_capacity(self.head.len().saturating_add(self.tail.len()));
@@ -81,8 +89,10 @@ impl CapturedStream {
     /// Transform retained bytes (for example, scrubbing secrets) while preserving original
     /// `observed_bytes`, `omitted_bytes`, and `end` metadata.
     ///
-    /// When `omitted_bytes == 0`, transforms the contiguous `head + tail` bytes together so a
-    /// token or multi-byte UTF-8 sequence straddling `head_limit` is handled intact.
+    /// Marks the resulting stream as transformed (`was_transformed() == true`), so
+    /// [`Self::complete_bytes`] returns `None` afterward. When `omitted_bytes == 0`, transforms
+    /// the contiguous `head + tail` bytes together so a token or multi-byte UTF-8 sequence
+    /// straddling `head_limit` is handled intact.
     #[must_use]
     pub fn map_bytes_preserving_meta(&self, mut transform: impl FnMut(&[u8]) -> Vec<u8>) -> Self {
         if self.omitted_bytes == 0 {
@@ -95,6 +105,7 @@ impl CapturedStream {
                 observed_bytes: self.observed_bytes,
                 omitted_bytes: 0,
                 end: self.end,
+                transformed: true,
             };
         }
         Self {
@@ -103,6 +114,7 @@ impl CapturedStream {
             observed_bytes: self.observed_bytes,
             omitted_bytes: self.omitted_bytes,
             end: self.end,
+            transformed: true,
         }
     }
 
@@ -221,6 +233,7 @@ impl Capture {
             observed_bytes: self.observed_bytes,
             omitted_bytes: self.omitted_bytes,
             end,
+            transformed: false,
         }
     }
 }

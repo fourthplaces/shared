@@ -26,5 +26,7 @@ bounded stream capture, audience-fenced outbound views, and replay-safe recovery
      `Serialize`, `Debug`, `Display`, nor `disclosure::Disclosed`**.
    - `MemberView` has zero fields capable of holding runtime strings, paths, codes, or operator
      actions, and `project_member` does not accept a `RunFailure`.
-5. **Optional `disclosure` integration:** Default feature `disclosure` provides `ScopedReport<V>`
-   implementing `disclosure::Disclosed`; disable default features for `serde`-only usage.
+5. **Optional `disclosure` integration:** Enable the opt-in `disclosure` feature for
+   `ScopedReport<V: OutboundView>` implementing `disclosure::Disclosed` (with redacted `Debug`,
+   no `Serialize`, and view extraction strictly via `ScopedReport::into_authorized`); default
+   builds require only `serde`.

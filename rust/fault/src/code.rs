@@ -92,6 +92,8 @@ pub enum Code {
     PaymentRequired,
     #[serde(rename = "input.too_large")]
     InputTooLarge,
+    #[serde(rename = "output.too_large")]
+    OutputTooLarge,
     #[serde(rename = "input.rejected")]
     InputRejected,
     #[serde(rename = "launch.missing")]
@@ -145,6 +147,7 @@ impl Code {
         Self::AccessDenied,
         Self::PaymentRequired,
         Self::InputTooLarge,
+        Self::OutputTooLarge,
         Self::InputRejected,
         Self::LaunchMissing,
         Self::LaunchTooLarge,
@@ -205,6 +208,14 @@ impl Code {
                 lasts: Lasts::Attempt,
                 specificity: 75,
                 operator_message: "The input exceeded the maximum supported size.",
+            },
+            Self::OutputTooLarge => Descriptor {
+                wire: "output.too_large",
+                blame: Blame::Limit,
+                retry_hint: RetryHint::NotUnchanged,
+                lasts: Lasts::Attempt,
+                specificity: 75,
+                operator_message: "The dependency output exceeded the local capture limit.",
             },
             Self::InputRejected => Descriptor {
                 wire: "input.rejected",

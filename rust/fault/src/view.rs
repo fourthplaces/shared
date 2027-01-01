@@ -511,21 +511,50 @@ pub fn project_operator_with_primary(
     }
 }
 
+#[cfg(feature = "disclosure")]
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::MemberView {}
+    impl Sealed for super::OperatorView {}
+}
+
+/// Marker trait for typed outbound views that may be wrapped in a [`ScopedReport`].
+///
+/// Sealed strictly to [`MemberView`] and [`OperatorView`] so local-only diagnostic types such as
+/// [`crate::Evidence`] or [`crate::CapturedStream`] cannot be wrapped and exported through
+/// `disclosure::Exportable::authorize`.
+#[cfg(feature = "disclosure")]
+pub trait OutboundView: sealed::Sealed {}
+
+#[cfg(feature = "disclosure")]
+impl OutboundView for MemberView {}
+
+#[cfg(feature = "disclosure")]
+impl OutboundView for OperatorView {}
+
 /// Policy-bound outbound report wrapper ensuring [`DisclosurePolicy`] is enforced before any
 /// caller can access or serialize the inner view `V`.
 ///
-/// Intentionally does **not** implement `Serialize` and provides no unguarded `view()` /
+/// Intentionally does **not** implement `Serialize`, redacts its `Debug` output to
+/// `"ScopedReport(..)"`, seals `V` to [`OutboundView`], and provides no unguarded `view()` /
 /// `into_view()` accessor: callers MUST authorize a destination through
 /// `disclosure::Exportable::authorize` and extract `V` via [`ScopedReport::into_authorized`].
 #[cfg(feature = "disclosure")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopedReport<V> {
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScopedReport<V: OutboundView> {
     policy: DisclosurePolicy,
     view: V,
 }
 
 #[cfg(feature = "disclosure")]
-impl<V> ScopedReport<V> {
+impl<V: OutboundView> std::fmt::Debug for ScopedReport<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScopedReport(..)")
+    }
+}
+
+#[cfg(feature = "disclosure")]
+impl<V: OutboundView> ScopedReport<V> {
     #[must_use]
     pub fn new(policy: DisclosurePolicy, view: V) -> Self {
         Self { policy, view }
@@ -540,7 +569,7 @@ impl<V> ScopedReport<V> {
 }
 
 #[cfg(feature = "disclosure")]
-impl<V> Disclosed for ScopedReport<V> {
+impl<V: OutboundView> Disclosed for ScopedReport<V> {
     fn disclosure(&self) -> &DisclosurePolicy {
         &self.policy
     }

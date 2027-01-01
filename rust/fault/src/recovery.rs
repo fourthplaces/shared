@@ -151,6 +151,12 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
         };
     }
 
+    if fault.is_authoritative() && matches!(fault.code, Code::OutputTooLarge) {
+        return NextAction::Stop {
+            stop: ChainStop::TargetsExhausted,
+        };
+    }
+
     if fault.is_authoritative()
         && matches!(desc.retry_hint, RetryHint::Backoff)
         && input.same_target_retries_left > 0
