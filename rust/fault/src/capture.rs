@@ -61,13 +61,70 @@ impl CapturedStream {
         self.omitted_bytes > 0
     }
 
-    /// Render a lossy local-only UTF-8 preview with an explicit truncation marker if bytes were omitted.
+    /// Return the exact, unmodified stream bytes **only** when zero bytes were omitted and capture
+    /// reached [`CaptureEnd::Eof`].
+    ///
+    /// Protocol parsers (JSON, RPC frames, structured stdout) MUST use this method instead of
+    /// [`Self::local_lossy_preview`], ensuring truncation or read/drain errors can never silently
+    /// corrupt or masquerade as malformed protocol output.
+    #[must_use]
+    pub fn complete_bytes(&self) -> Option<Vec<u8>> {
+        if self.omitted_bytes > 0 || !matches!(self.end, CaptureEnd::Eof) {
+            return None;
+        }
+        let mut exact = Vec::with_capacity(self.head.len().saturating_add(self.tail.len()));
+        exact.extend_from_slice(&self.head);
+        exact.extend_from_slice(&self.tail);
+        Some(exact)
+    }
+
+    /// Transform retained bytes (for example, scrubbing secrets) while preserving original
+    /// `observed_bytes`, `omitted_bytes`, and `end` metadata.
+    ///
+    /// When `omitted_bytes == 0`, transforms the contiguous `head + tail` bytes together so a
+    /// token or multi-byte UTF-8 sequence straddling `head_limit` is handled intact.
+    #[must_use]
+    pub fn map_bytes_preserving_meta(&self, mut transform: impl FnMut(&[u8]) -> Vec<u8>) -> Self {
+        if self.omitted_bytes == 0 {
+            let mut joined = Vec::with_capacity(self.head.len().saturating_add(self.tail.len()));
+            joined.extend_from_slice(&self.head);
+            joined.extend_from_slice(&self.tail);
+            return Self {
+                head: transform(&joined),
+                tail: Vec::new(),
+                observed_bytes: self.observed_bytes,
+                omitted_bytes: 0,
+                end: self.end,
+            };
+        }
+        Self {
+            head: transform(&self.head),
+            tail: transform(&self.tail),
+            observed_bytes: self.observed_bytes,
+            omitted_bytes: self.omitted_bytes,
+            end: self.end,
+        }
+    }
+
+    /// Render a lossy local-only UTF-8 diagnostic preview with an explicit truncation marker if
+    /// bytes were omitted.
+    ///
+    /// When `omitted_bytes == 0`, concatenates `head + tail` before decoding so multi-byte UTF-8
+    /// characters straddling `head_limit` are never split into replacement characters.
+    /// Never use this output for structured protocol parsing — use [`Self::complete_bytes`].
     #[must_use]
     pub fn local_lossy_preview(&self) -> String {
-        let mut out = String::from_utf8_lossy(&self.head).into_owned();
-        if self.omitted_bytes > 0 {
-            out.push_str(&format!("\n[... {} bytes omitted ...]\n", self.omitted_bytes));
+        if self.omitted_bytes == 0 {
+            if self.tail.is_empty() {
+                return String::from_utf8_lossy(&self.head).into_owned();
+            }
+            let mut joined = Vec::with_capacity(self.head.len().saturating_add(self.tail.len()));
+            joined.extend_from_slice(&self.head);
+            joined.extend_from_slice(&self.tail);
+            return String::from_utf8_lossy(&joined).into_owned();
         }
+        let mut out = String::from_utf8_lossy(&self.head).into_owned();
+        out.push_str(&format!("\n[... {} bytes omitted ...]\n", self.omitted_bytes));
         if !self.tail.is_empty() {
             out.push_str(&String::from_utf8_lossy(&self.tail));
         }
@@ -89,11 +146,11 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Default capture budget: 16 KiB head + 112 KiB tail = 128 KiB max RAM per stream.
+    /// Default capture retention budget: 16 KiB head + 112 KiB tail = 128 KiB retained bytes per stream.
     pub const DEFAULT_HEAD_LIMIT: usize = 16 * 1024;
     pub const DEFAULT_TAIL_LIMIT: usize = 112 * 1024;
 
-    /// Create a new capture with explicit byte caps.
+    /// Create a new capture with explicit retained byte caps.
     #[must_use]
     pub fn new(head_limit: usize, tail_limit: usize) -> Self {
         Self {
@@ -106,7 +163,7 @@ impl Capture {
         }
     }
 
-    /// Create a capture with the default 16 KiB head + 112 KiB tail budget.
+    /// Create a capture with the default 16 KiB head + 112 KiB tail retained-bytes budget.
     #[must_use]
     pub fn with_defaults() -> Self {
         Self::new(Self::DEFAULT_HEAD_LIMIT, Self::DEFAULT_TAIL_LIMIT)
@@ -171,19 +228,22 @@ impl Capture {
 /// Opaque local-host identifier pointing to stored [`Evidence`].
 ///
 /// Safe to include in an operator wire view because possessing the ID grants no access without
-/// separate local host authorization.
+/// separate local host authorization. Leading dots and `..` are forbidden so joining an
+/// [`EvidenceRef`] to a local directory cannot traverse paths.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct EvidenceRef(String);
 
 impl EvidenceRef {
-    /// Construct a validated opaque reference (`[A-Za-z0-9_.-]{1,64}`).
+    /// Construct a validated opaque reference (`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, no `..`).
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Option<Self> {
         let s = raw.into();
         let trimmed = s.trim();
-        if trimmed.is_empty()
+        let first = trimmed.bytes().next()?;
+        if !first.is_ascii_alphanumeric()
             || trimmed.len() > 64
+            || trimmed.contains("..")
             || !trimmed
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))

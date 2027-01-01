@@ -1,10 +1,10 @@
 #[cfg(feature = "disclosure")]
-use disclosure::{Disclosed, DisclosurePolicy};
+use disclosure::{Disclosed, DisclosurePolicy, Exportable};
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 use crate::capture::EvidenceRef;
 use crate::code::{Basis, Blame, Code, Lasts, RetryHint};
-use crate::fault::{ChainStop, RunFailure, StatusDetail};
+use crate::fault::{ChainStop, ComponentLabel, Fault, RunFailure, StatusDetail};
 
 /// Version of the outbound [`MemberView`] and [`OperatorView`] JSON wire contract.
 pub const WIRE_SCHEMA_VERSION: u16 = 1;
@@ -41,45 +41,6 @@ impl<'de> Deserialize<'de> for PublicReference {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::new(raw).ok_or_else(|| de::Error::custom("invalid public reference"))
-    }
-}
-
-/// Trusted, operator-visible component label (e.g. `"Primary"`, `"Storage"`, `"Gateway"`).
-///
-/// Must originate from trusted adapter metadata, never from raw stderr or untrusted input.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct ComponentLabel(String);
-
-impl ComponentLabel {
-    /// Validate a short printable label (`[A-Za-z0-9 @._:-]{1,48}`, no control chars or path separators).
-    #[must_use]
-    pub fn new(raw: impl Into<String>) -> Option<Self> {
-        let s = raw.into();
-        let trimmed = s.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 48
-            || trimmed.contains("..")
-            || !trimmed.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(b, b' ' | b'@' | b'.' | b'_' | b'-' | b':')
-            })
-        {
-            return None;
-        }
-        Some(Self(trimmed.to_string()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for ComponentLabel {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).ok_or_else(|| de::Error::custom("invalid component label"))
     }
 }
 
@@ -260,7 +221,6 @@ impl<'de> Deserialize<'de> for MemberView {
             schema: u16,
             reference: PublicReference,
             state: MemberState,
-            #[serde(default)]
             actions: Vec<ActionView<MemberActionKind>>,
         }
         let wire = Wire::deserialize(deserializer)?;
@@ -276,6 +236,7 @@ impl<'de> Deserialize<'de> for MemberView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperatorAttemptView {
     component: ComponentLabel,
+    attempted: bool,
     code: Code,
     basis: Basis,
     blame: Blame,
@@ -294,6 +255,12 @@ impl OperatorAttemptView {
     #[must_use]
     pub fn component(&self) -> &ComponentLabel {
         &self.component
+    }
+
+    /// True if this candidate actually executed and failed; false if skipped pre-launch.
+    #[must_use]
+    pub const fn attempted(&self) -> bool {
+        self.attempted
     }
 
     #[must_use]
@@ -347,6 +314,7 @@ impl<'de> Deserialize<'de> for OperatorAttemptView {
         #[derive(Deserialize)]
         struct Wire {
             component: ComponentLabel,
+            attempted: bool,
             code: Code,
             basis: Basis,
             #[serde(default)]
@@ -361,6 +329,7 @@ impl<'de> Deserialize<'de> for OperatorAttemptView {
         // Always re-derive descriptor metadata and `message` from `code`, ignoring untrusted wire prose.
         Ok(Self {
             component: wire.component,
+            attempted: wire.attempted,
             code: wire.code,
             basis: wire.basis,
             blame: desc.blame,
@@ -443,16 +412,10 @@ impl<'de> Deserialize<'de> for OperatorView {
             schema: u16,
             reference: PublicReference,
             state: MemberState,
-            #[serde(default = "default_stop")]
             stop: ChainStop,
             primary_code: Code,
-            #[serde(default)]
             attempts: Vec<OperatorAttemptView>,
-            #[serde(default)]
             actions: Vec<ActionView<OperatorActionKind>>,
-        }
-        fn default_stop() -> ChainStop {
-            ChainStop::NeedsOperator
         }
         let wire = Wire::deserialize(deserializer)?;
         if wire.schema != WIRE_SCHEMA_VERSION {
@@ -475,7 +438,7 @@ impl<'de> Deserialize<'de> for OperatorView {
 
 /// Construct a [`MemberView`] strictly from public state and member actions.
 ///
-/// Notice this function intentionally does **not** accept a [`RunFailure`] or [`crate::Fault`]:
+/// Notice this function intentionally does **not** accept a [`RunFailure`] or [`Fault`]:
 /// internal diagnostics cannot enter the member payload by construction.
 #[must_use]
 pub fn project_member(
@@ -492,7 +455,7 @@ pub fn project_member(
     }
 }
 
-/// Construct an [`OperatorView`] from a typed [`RunFailure`].
+/// Construct an [`OperatorView`] from a typed [`RunFailure`] using [`RunFailure::primary_fault`].
 #[must_use]
 pub fn project_operator(
     reference: PublicReference,
@@ -500,7 +463,19 @@ pub fn project_operator(
     failure: &RunFailure,
     actions: Vec<ActionView<OperatorActionKind>>,
 ) -> OperatorView {
-    let primary = failure.primary_fault();
+    project_operator_with_primary(reference, state, failure, failure.primary_fault(), actions)
+}
+
+/// Construct an [`OperatorView`] using a caller-selected primary [`Fault`] (for example, from
+/// [`RunFailure::primary_fault_by`]).
+#[must_use]
+pub fn project_operator_with_primary(
+    reference: PublicReference,
+    state: MemberState,
+    failure: &RunFailure,
+    primary: Fault,
+    actions: Vec<ActionView<OperatorActionKind>>,
+) -> OperatorView {
     let p_desc = primary.descriptor();
     let attempts = failure
         .attempts
@@ -510,6 +485,7 @@ pub fn project_operator(
             let d = f.descriptor();
             OperatorAttemptView {
                 component: a.component.clone(),
+                attempted: a.outcome.was_attempted(),
                 code: f.code,
                 basis: f.basis,
                 blame: d.blame,
@@ -535,10 +511,12 @@ pub fn project_operator(
     }
 }
 
-/// Policy-bound outbound report wrapper ensuring [`DisclosurePolicy`] survives projection.
+/// Policy-bound outbound report wrapper ensuring [`DisclosurePolicy`] is enforced before any
+/// caller can access or serialize the inner view `V`.
 ///
-/// Redacting or projecting into [`MemberView`] or [`OperatorView`] never downgrades a `LocalOnly`
-/// policy; callers still pass `ScopedReport<V>` through `disclosure::Exportable::authorize`.
+/// Intentionally does **not** implement `Serialize` and provides no unguarded `view()` /
+/// `into_view()` accessor: callers MUST authorize a destination through
+/// `disclosure::Exportable::authorize` and extract `V` via [`ScopedReport::into_authorized`].
 #[cfg(feature = "disclosure")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedReport<V> {
@@ -553,14 +531,11 @@ impl<V> ScopedReport<V> {
         Self { policy, view }
     }
 
+    /// Extract the inner view strictly after [`disclosure::Exportable::authorize`] has approved
+    /// the destination.
     #[must_use]
-    pub fn view(&self) -> &V {
-        &self.view
-    }
-
-    #[must_use]
-    pub fn into_view(self) -> V {
-        self.view
+    pub fn into_authorized(exported: Exportable<Self>) -> V {
+        exported.into_inner().view
     }
 }
 

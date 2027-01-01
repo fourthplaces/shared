@@ -2,6 +2,10 @@ use crate::code::{Blame, Code, Lasts, RetryHint};
 use crate::fault::{ChainStop, Fault};
 
 /// Whether repeating an interrupted operation is proven safe against duplicate side effects.
+///
+/// Hosts that allow switching to another target (`has_next_eligible_target = true`) attest via
+/// [`ReplaySafety::Safe`] that retrying or re-issuing the operation on the next eligible target
+/// will not duplicate non-idempotent side effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReplaySafety {
     /// Target never started, operation is strictly read-only, or effects are idempotently checkpointed.
@@ -22,8 +26,11 @@ pub struct RecoveryPolicy {
     /// Allow switching to another eligible target when the current target rejects the input
     /// (for example, format or schema incompatibility across heterogeneous backends).
     pub fallback_on_input_rejected: bool,
+    /// Allow switching to another eligible target when the input exceeds the current target's
+    /// size limit (for example, failing over to a backend with a larger payload or context cap).
+    pub fallback_on_input_too_large: bool,
     /// Park terminal unclassified failures (`ProcessFailed`, `ProtocolInvalid`, `Unknown`, etc.)
-    /// for an operator (`NeedsOperator`) instead of stopping immediately (`NoEligibleTarget`).
+    /// for an operator (`NeedsOperator`) instead of stopping immediately (`TargetsExhausted`).
     pub park_unknown_for_operator: bool,
 }
 
@@ -34,6 +41,7 @@ impl RecoveryPolicy {
         Self {
             fallback_on_isolation_failure: false,
             fallback_on_input_rejected: false,
+            fallback_on_input_too_large: false,
             park_unknown_for_operator: false,
         }
     }
@@ -45,6 +53,7 @@ impl RecoveryPolicy {
         Self {
             fallback_on_isolation_failure: false,
             fallback_on_input_rejected: false,
+            fallback_on_input_too_large: false,
             park_unknown_for_operator: true,
         }
     }
@@ -61,7 +70,8 @@ impl Default for RecoveryPolicy {
 pub struct RecoveryInput {
     pub replay_safety: ReplaySafety,
     pub has_next_eligible_target: bool,
-    pub remaining_budget_ms: u32,
+    /// Remaining wait budget in milliseconds for same-target backoff delays.
+    pub remaining_backoff_budget_ms: u32,
     pub default_backoff_ms: u32,
     pub same_target_retries_left: u8,
     pub policy: RecoveryPolicy,
@@ -85,11 +95,12 @@ pub enum NextAction {
 ///
 /// 1. [`Code::Cancelled`] always stops immediately.
 /// 2. [`ReplaySafety::NeedsReconciliation`] never retries or switches targets automatically.
-/// 3. Non-authoritative classifications (`TextHint` / `Unclassified`) never trigger blind
-///    same-target retries.
-/// 4. Respects `retry_after_ms` against `remaining_budget_ms`.
-/// 5. Isolation fallback, input-rejection fallback, and operator parking on unclassified errors
-///    are governed explicitly by [`RecoveryPolicy`].
+/// 3. Fail-closed isolation and approval stops are never weakened by lower provenance (`TextHint`).
+/// 4. Non-authoritative classifications (`TextHint` / `Unclassified`) never trigger blind
+///    same-target retries or claim `RetryBudgetExhausted`.
+/// 5. Respects `retry_after_ms` against `remaining_backoff_budget_ms`.
+/// 6. Isolation fallback, input-rejection fallback, input-size fallback, and operator parking on
+///    unclassified errors are governed explicitly by [`RecoveryPolicy`].
 #[must_use]
 pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
     if matches!(fault.code, Code::Cancelled) {
@@ -104,7 +115,8 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
         };
     }
 
-    if matches!(fault.code, Code::IsolationFailed) && fault.is_authoritative() {
+    // Fail-closed safety fence: weaker provenance must NEVER bypass an isolation refusal!
+    if matches!(fault.code, Code::IsolationFailed) {
         if input.policy.fallback_on_isolation_failure && input.has_next_eligible_target {
             return NextAction::TryNextTarget;
         }
@@ -121,12 +133,21 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
 
     let desc = fault.descriptor();
 
-    if matches!(desc.blame, Blame::Input) {
+    if fault.is_authoritative() && matches!(desc.blame, Blame::Input) {
         if input.policy.fallback_on_input_rejected && input.has_next_eligible_target {
             return NextAction::TryNextTarget;
         }
         return NextAction::Stop {
-            stop: ChainStop::NoEligibleTarget,
+            stop: ChainStop::TargetsExhausted,
+        };
+    }
+
+    if fault.is_authoritative() && matches!(fault.code, Code::InputTooLarge) {
+        if input.policy.fallback_on_input_too_large && input.has_next_eligible_target {
+            return NextAction::TryNextTarget;
+        }
+        return NextAction::Stop {
+            stop: ChainStop::TargetsExhausted,
         };
     }
 
@@ -138,7 +159,7 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
             Some(ms) => ms,
             None => input.default_backoff_ms,
         };
-        if wait_ms <= input.remaining_budget_ms {
+        if wait_ms <= input.remaining_backoff_budget_ms {
             return NextAction::RetrySame { after_ms: wait_ms };
         }
     }
@@ -147,7 +168,7 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
         return NextAction::TryNextTarget;
     }
 
-    if matches!(fault.code, Code::PaymentRequired) {
+    if fault.is_authoritative() && matches!(fault.code, Code::PaymentRequired) {
         return NextAction::ParkForOperator {
             stop: ChainStop::SpendingLimitReached,
         };
@@ -159,17 +180,16 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
         };
     }
 
-    if matches!(desc.lasts, Lasts::UntilFixed) || matches!(desc.blame, Blame::Setup | Blame::Budget)
+    if fault.is_authoritative()
+        && (matches!(desc.lasts, Lasts::UntilFixed)
+            || matches!(desc.blame, Blame::Setup | Blame::Budget))
     {
         return NextAction::ParkForOperator {
             stop: ChainStop::NeedsOperator,
         };
     }
 
-    if matches!(
-        fault.code,
-        Code::RateLimited | Code::Unavailable | Code::DeadlineExceeded
-    ) {
+    if fault.is_authoritative() && matches!(desc.retry_hint, RetryHint::Backoff) {
         return NextAction::Stop {
             stop: ChainStop::RetryBudgetExhausted,
         };
@@ -181,7 +201,7 @@ pub const fn decide_next(fault: Fault, input: RecoveryInput) -> NextAction {
         }
     } else {
         NextAction::Stop {
-            stop: ChainStop::NoEligibleTarget,
+            stop: ChainStop::TargetsExhausted,
         }
     }
 }

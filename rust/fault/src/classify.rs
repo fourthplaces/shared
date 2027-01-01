@@ -53,10 +53,11 @@ pub fn parse_retry_after_ms(header_value: &str) -> Option<u32> {
     Some(u32::try_from(ms).unwrap_or(u32::MAX))
 }
 
-/// Classify a standard HTTP status code into a structured [`Fault`].
+/// Classify an HTTP status code into a structured [`Fault`].
 ///
-/// Returns `None` for non-error statuses (`< 400`). Standard operational status codes map to
-/// [`Basis::StructuredProtocol`]; unrecognized `4xx` codes degrade to
+/// Returns `None` for non-error statuses (`< 400`). Non-transient capability errors (`501 Not
+/// Implemented`, `505 HTTP Version Not Supported`) are intentionally **not** classified as
+/// backoff-retryable [`Code::Unavailable`]; unrecognized statuses degrade to
 /// `Fault::new(Code::Unknown, Basis::Unclassified)`.
 #[must_use]
 pub const fn classify_http_status(status: u16, retry_after_ms: Option<u32>) -> Option<Fault> {
@@ -71,6 +72,8 @@ pub const fn classify_http_status(status: u16, retry_after_ms: Option<u32>) -> O
         413 => (Code::InputTooLarge, Basis::StructuredProtocol),
         429 => (Code::RateLimited, Basis::StructuredProtocol),
         400 | 422 => (Code::InputRejected, Basis::StructuredProtocol),
+        // Permanent protocol/capability server responses must not trigger transient backoff retries.
+        501 | 505 => (Code::Unknown, Basis::Unclassified),
         500..=599 => (Code::Unavailable, Basis::StructuredProtocol),
         _ => (Code::Unknown, Basis::Unclassified),
     };
